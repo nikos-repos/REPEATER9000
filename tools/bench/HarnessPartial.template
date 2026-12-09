@@ -1,0 +1,91 @@
+
+namespace NinjaTrader.NinjaScript.__NS__
+{
+    public partial class Repeater9000Window : HarnessUi.IHarnessEngine
+    {
+        private readonly List<string> _harnessStatuses = new List<string>();
+
+        private void InitializeUI() { }
+        private void LoadSettings() { }
+
+        // Real SaveSettings writes XML then rebuilds the route map; keep the rebuild.
+        private void SaveSettings()
+        {
+            if (!_isDisposed) RebuildFollowerMap();
+        }
+
+        private void UpdateStatus(string message)
+        {
+            lock (_harnessStatuses) _harnessStatuses.Add(message);
+        }
+
+        public void Configure(string[][] groups, string[][] followers)
+        {
+            _groups.Clear();
+            foreach (string[] g in groups)
+            {
+                FollowerGroupData group = new FollowerGroupData(g[0]);
+                group.LeaderAccountName = g[1];
+                _groups.Add(group);
+            }
+            _followers.Clear();
+            foreach (string[] f in followers)
+            {
+                FollowerAccountData follower = new FollowerAccountData(f[0]);
+                follower.GroupName = f[1];
+                _followers.Add(follower);
+            }
+            SaveSettings();
+        }
+
+        // Mirrors OnCopyingButtonClick / the latency probe checkbox handlers.
+        public void SetCopying(bool on)
+        {
+            _isCopyingEnabled = on;
+            SaveSettings();
+        }
+
+        public void SetProbe(bool on)
+        {
+            _isLatencyProbeEnabled = on;
+            if (on) EnsureLatencyProbeFile(); else _pendingOrders.Clear();
+            SaveSettings();
+        }
+
+        public bool IsIdle()
+        {
+            // Direct enumeration: no all-bucket lock or snapshot, whichever map type the variant uses.
+            foreach (KeyValuePair<string, SubmitQueue> pair in _submitQueues)
+            {
+                SubmitQueue q = pair.Value;
+                if (q.IsCompleted) continue;
+                if (!q.Requests.IsEmpty || __BUSY__) return false;
+            }
+            return true;
+        }
+
+        public void CloseEngine()
+        {
+            Shutdown();
+        }
+
+        public List<string> Statuses
+        {
+            get { lock (_harnessStatuses) return new List<string>(_harnessStatuses); }
+        }
+
+        public string Counts()
+        {
+            List<string> parts = new List<string>();
+            foreach (System.Reflection.FieldInfo f in GetType().GetFields(
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic))
+            {
+                System.Collections.ICollection c = f.GetValue(this) as System.Collections.ICollection;
+                if (c != null && f.Name != "_harnessStatuses")
+                    parts.Add(f.Name + "=" + c.Count);
+            }
+            parts.Sort(StringComparer.Ordinal);
+            return string.Join(" ", parts.ToArray());
+        }
+    }
+}
