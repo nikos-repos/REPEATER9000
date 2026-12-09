@@ -312,6 +312,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             public readonly FollowerAccountData Follower;
             public readonly Account Account;
             public readonly SubmitQueue Queue;
+            private Tuple<Instrument, string> _scopeKey; // last instrument's key; immutable, so races only miss
 
             public FollowerCopyRoute(FollowerAccountData follower, Account account, SubmitQueue queue)
             {
@@ -319,14 +320,22 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Account = account;
                 Queue = queue;
             }
+
+            public string ScopeKey(Instrument instrument)
+            {
+                Tuple<Instrument, string> entry = _scopeKey;
+                if (entry == null || !ReferenceEquals(entry.Item1, instrument))
+                    _scopeKey = entry = Tuple.Create(instrument, FollowerScopeKey(Follower.AccountName, instrument));
+                return entry.Item2;
+            }
         }
 
         // One mapped follower order per master order per follower account. The
         // master ATM is the source of truth; the link carries the latest master
-        // state (Target*) that the follower order must converge to.
+        // state (Target*) that the follower order must converge to. The link is
+        // its own lock: lock (link) guards FollowerOrder and the Target* fields.
         private sealed class OrderLink
         {
-            public readonly object Gate = new object();
             public readonly Account MasterAccount;
             public readonly long MasterOrderId;
             public readonly string MasterOco;
@@ -342,7 +351,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             public readonly SubmitQueue Queue;       // the follower's submit worker
             public readonly CopyRequest SyncRequest; // reused: SyncQueued allows one in flight
 
-            public Order FollowerOrder;          // assigned once by the submit worker (under Gate)
+            public Order FollowerOrder;          // assigned once by the submit worker (under the lock)
             public volatile bool IsSubmitted;
             public volatile bool CancelRequested;
             public volatile bool IsTerminal;     // follower order reached a terminal state
@@ -350,9 +359,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             public volatile bool MasterTerminal; // master order filled/cancelled/rejected
             public int SyncQueued;
 
-            public double TargetLimitPrice;      // master-side values, guarded by Gate
+            public double TargetLimitPrice;      // master-side values, under the lock
             public double TargetStopPrice;
-            public int TargetQuantity;           // follower-scaled quantity, guarded by Gate
+            public int TargetQuantity;           // follower-scaled quantity, under the lock
 
             public OrderLink(Account masterAccount, long masterOrderId, string masterOco,
                 FollowerCopyRoute route, string scopeKey, Instrument instrument,
@@ -385,6 +394,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             public readonly bool IsCreate;
             public readonly long MasterReceivedTicks;
             public readonly DateTime MasterReceivedUtc;
+            public WorkBatch Batch; // the batch it was last posted in; null for a single post
 
             public CopyRequest(OrderLink link, long masterReceivedTicks,
                 DateTime masterReceivedUtc)
@@ -399,6 +409,48 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 Link = link;
                 IsCreate = false;
+            }
+        }
+
+        // Requests for several followers raised by one order event. All of them are
+        // queued before any worker is woken; the posting thread then rings the
+        // workers in order and every worker it wakes helps ring the rest, so N
+        // parked workers are awake after a few wake latencies instead of N
+        // back-to-back kernel calls on NinjaTrader's event thread.
+        private sealed class WorkBatch
+        {
+            private readonly SubmitQueue[] _queues; // capacity = most requests the caller can add
+            private int _count;
+            private int _next;
+            private volatile bool _armed;
+
+            public WorkBatch(int capacity)
+            {
+                _queues = new SubmitQueue[capacity];
+            }
+
+            public void Add(CopyRequest request)
+            {
+                request.Batch = this;
+                request.Link.Queue.Requests.Enqueue(request);
+                _queues[_count++] = request.Link.Queue;
+            }
+
+            // Posting thread, after the last Add.
+            public void Wake()
+            {
+                _armed = true;
+                Help();
+            }
+
+            // Rings every worker nobody has rung yet; woken workers call it too.
+            public void Help()
+            {
+                if (!_armed)
+                    return;
+                int i;
+                while ((i = Interlocked.Increment(ref _next) - 1) < _count)
+                    _queues[i].WakeIfParked();
             }
         }
 
@@ -434,12 +486,61 @@ namespace NinjaTrader.NinjaScript.AddOns
         // One per follower account, created with its route on the window thread.
         // SubmitGate serializes that account's API calls (never across accounts,
         // so one follower's slow Submit cannot stall every other copy).
+        //
+        // A worker that runs dry parks on a kernel event at once; Post pays for a
+        // kernel wake only when the worker is parked. Spinning before parking was
+        // measured and loses: a spinning worker competes for the core with the
+        // event thread and the other workers, so it is slower under load and burns
+        // CPU. ManualResetEventSlim is not used for that reason: its spin phase
+        // scales with the core count, burns milliseconds of CPU per follower after
+        // every event, and sleeps in 1 ms steps.
         private sealed class SubmitQueue
         {
+            public const int Running = 0, Parked = 1;
+
             public readonly ConcurrentQueue<CopyRequest> Requests = new ConcurrentQueue<CopyRequest>();
-            public readonly ManualResetEventSlim Signal = new ManualResetEventSlim(false);
             public readonly object SubmitGate = new object();
             public volatile bool IsCompleted;
+            public int State; // Running or Parked; written only by the worker
+            private readonly AutoResetEvent _wake = new AutoResetEvent(false);
+
+            public void Post(CopyRequest request)
+            {
+                Requests.Enqueue(request); // interlocked: ordered before the State read
+                WakeIfParked();
+            }
+
+            // The caller must have enqueued (or seen enqueued) the request first.
+            public void WakeIfParked()
+            {
+                if (Volatile.Read(ref State) == Parked)
+                    _wake.Set();
+            }
+
+            public void Stop()
+            {
+                IsCompleted = true;
+                _wake.Set();
+            }
+
+            // Blocks until a request arrives; null once stopped.
+            public CopyRequest Take()
+            {
+                CopyRequest request;
+                while (!IsCompleted)
+                {
+                    if (Requests.TryDequeue(out request))
+                        return request;
+
+                    // Full fence before the re-check pairs with Post: either Post sees
+                    // Parked and wakes us, or we see its request and skip the wait.
+                    Interlocked.Exchange(ref State, Parked);
+                    if (Requests.IsEmpty && !IsCompleted)
+                        _wake.WaitOne();
+                    Volatile.Write(ref State, Running);
+                }
+                return null;
+            }
         }
 
         #endregion
@@ -511,8 +612,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // JIT the copier ahead of the first trade. Otherwise the first copy of the
-        // session compiles this class, its nested types and the generic collections
-        // it uses on the account event thread, delaying every follower by milliseconds.
+        // session compiles and loads, on the account event thread, this class, its
+        // nested types and every generic collection they hold (including the
+        // collections' own node and segment types), delaying every follower.
         private static void PrepareEventPath()
         {
             const System.Reflection.BindingFlags members = System.Reflection.BindingFlags.DeclaredOnly |
@@ -520,9 +622,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                 System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
             List<Type> types = new List<Type>(typeof(Repeater9000Window).GetNestedTypes(members));
             types.Add(typeof(Repeater9000Window));
-            foreach (System.Reflection.FieldInfo field in typeof(Repeater9000Window).GetFields(members))
-                if (field.FieldType.IsGenericType)
-                    types.Add(field.FieldType);
+            HashSet<Type> seen = new HashSet<Type>(types);
+            int ownTypes = types.Count;
+            GC.KeepAlive(DateTime.UtcNow); // its first call pays a one-time setup (~10 us)
+            for (int t = 0; t < ownTypes; t++)
+            {
+                if (!types[t].ContainsGenericParameters)
+                    System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(types[t].TypeHandle);
+                foreach (System.Reflection.FieldInfo field in types[t].GetFields(members))
+                    AddGenericType(field.FieldType, types, seen);
+            }
 
             foreach (Type type in types)
             {
@@ -544,7 +653,52 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     if (method.IsAbstract || method.ContainsGenericParameters)
                         continue;
-                    System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(method.MethodHandle, instantiation);
+                    try
+                    {
+                        System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(method.MethodHandle, instantiation);
+                    }
+                    catch (Exception)
+                    {
+                        // Best effort: a method that cannot be prepared JITs on its first call.
+                    }
+                }
+            }
+        }
+
+        // A closed generic type (or array of one) plus its generic definition's nested
+        // types closed over the same arguments: dictionary nodes, queue segments.
+        private static void AddGenericType(Type type, List<Type> types, HashSet<Type> seen)
+        {
+            while (type.IsArray)
+                type = type.GetElementType();
+            if (!type.IsGenericType || type.ContainsGenericParameters || !seen.Add(type))
+                return;
+            types.Add(type);
+            Type[] arguments = type.GetGenericArguments();
+
+            // Struct keys: the default comparer is built by reflection and JIT-compiled
+            // on first use (over 100 us on the first copy); build and prepare it now.
+            foreach (Type argument in arguments)
+            {
+                if (!argument.IsValueType)
+                    continue;
+                object comparer = typeof(EqualityComparer<>).MakeGenericType(argument)
+                    .GetProperty("Default").GetValue(null, null);
+                if (seen.Add(comparer.GetType()))
+                    types.Add(comparer.GetType());
+            }
+            foreach (Type nested in type.GetGenericTypeDefinition().GetNestedTypes(
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
+            {
+                if (!nested.IsGenericTypeDefinition || nested.GetGenericArguments().Length != arguments.Length)
+                    continue;
+                try
+                {
+                    AddGenericType(nested.MakeGenericType(arguments), types, seen);
+                }
+                catch (ArgumentException)
+                {
+                    // The nested type's constraints reject these arguments; skip it.
                 }
             }
         }
@@ -866,15 +1020,20 @@ namespace NinjaTrader.NinjaScript.AddOns
             int leaderQuantity = order.Quantity;
 
             // Pass 1: build and register every link before any submit can run,
-            // so master change/cancel events always find the mapping.
+            // so master change/cancel events always find the mapping. The hand-off
+            // storage is reserved first: nothing follower-sized may be allocated
+            // between registering a link and posting its create.
             List<OrderLink> links = new List<OrderLink>(routes.Length);
+            OrderLink[] toPost = new OrderLink[routes.Length];
+            int count = 0;
+            WorkBatch batch = new WorkBatch(routes.Length);
             for (int i = 0; i < routes.Length; i++)
             {
                 try
                 {
                     FollowerCopyRoute route = routes[i];
                     string followerName = route.Follower.AccountName;
-                    string scopeKey = FollowerScopeKey(followerName, instrument);
+                    string scopeKey = route.ScopeKey(instrument);
 
                     // Exits are copied whenever the follower has copied exposure to protect.
                     bool copyable = !isExit || CanCopyExitToFollower(route, instrument, scopeKey);
@@ -885,27 +1044,23 @@ namespace NinjaTrader.NinjaScript.AddOns
                     if (quantity <= 0)
                         continue;
 
-                    LinkKey linkKey = new LinkKey(order.Id, followerName);
-                    if (_linksByMasterFollower.ContainsKey(linkKey))
-                        continue;
-
                     // One follower OCO id per master OCO group per follower.
                     // Sibling stop/target copies share it, so the venue's own
                     // OCO handling protects the bracket even if the copier lags.
                     string followerOco = string.Empty;
                     if (masterOco.Length > 0)
-                    {
                         followerOco = _followerOcoByMasterOco.GetOrAdd(
-                            masterOco + "|" + followerName,
-                            k => "RPT9K" + Guid.NewGuid().ToString("N"));
-                    }
+                            masterOco + "|" + followerName, k => "RPT9K" + Guid.NewGuid().ToString("N"));
 
                     OrderLink link = new OrderLink(account, order.Id, masterOco, route, scopeKey,
                         instrument, order.OrderAction, order.OrderType, order.TimeInForce,
                         followerOco, isExit, quantity, limitPrice, stopPrice);
 
-                    _linksByMasterFollower[linkKey] = link;
+                    // At most one link per master order per follower account.
+                    if (!_linksByMasterFollower.TryAdd(new LinkKey(order.Id, followerName), link))
+                        continue;
                     links.Add(link);
+                    toPost[count++] = link;
 
                     if (followerOco.Length > 0)
                     {
@@ -924,17 +1079,21 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
             }
 
-            if (links.Count == 0)
+            if (count == 0)
                 return;
 
             _linksByMasterOrderId[order.Id] = links;
 
-            // Pass 2: hand off to the per-follower submit workers.
-            for (int i = 0; i < links.Count; i++)
+            // Pass 2: hand off to the per-follower submit workers. Iterate the private
+            // array: once published, `links` shrinks as follower orders finish.
+            try
             {
-                OrderLink link = links[i];
-                link.Queue.Requests.Enqueue(new CopyRequest(link, masterReceivedTicks, masterReceivedUtc));
-                link.Queue.Signal.Set();
+                for (int i = 0; i < count; i++)
+                    batch.Add(new CopyRequest(toPost[i], masterReceivedTicks, masterReceivedUtc));
+            }
+            finally
+            {
+                batch.Wake(); // whatever was queued gets its wake, even if a later Add failed
             }
         }
 
@@ -1027,33 +1186,44 @@ namespace NinjaTrader.NinjaScript.AddOns
             int masterQuantity = masterOrder.Quantity;
 
             OrderLink[] snapshot = SnapshotLinks(links);
-            for (int i = 0; i < snapshot.Length; i++)
+            // Allocated before any target is written: once a target changes, nothing
+            // may fail before its sync is claimed and queued, or an identical later
+            // update would see no change and the follower would never converge.
+            WorkBatch batch = new WorkBatch(snapshot.Length);
+            try
             {
-                OrderLink link = snapshot[i];
-                int quantity = masterQuantity;
-                bool dirty = false;
-                lock (link.Gate)
+                for (int i = 0; i < snapshot.Length; i++)
                 {
-                    if (link.IsTerminal || link.CancelRequested)
-                        continue;
-                    if (link.TargetLimitPrice != limitPrice)
+                    OrderLink link = snapshot[i];
+                    int quantity = masterQuantity;
+                    bool dirty = false;
+                    lock (link)
                     {
-                        link.TargetLimitPrice = limitPrice;
-                        dirty = true;
+                        if (link.IsTerminal || link.CancelRequested)
+                            continue;
+                        if (link.TargetLimitPrice != limitPrice)
+                        {
+                            link.TargetLimitPrice = limitPrice;
+                            dirty = true;
+                        }
+                        if (link.TargetStopPrice != stopPrice)
+                        {
+                            link.TargetStopPrice = stopPrice;
+                            dirty = true;
+                        }
+                        if (quantity > 0 && link.TargetQuantity != quantity)
+                        {
+                            link.TargetQuantity = quantity;
+                            dirty = true;
+                        }
                     }
-                    if (link.TargetStopPrice != stopPrice)
-                    {
-                        link.TargetStopPrice = stopPrice;
-                        dirty = true;
-                    }
-                    if (quantity > 0 && link.TargetQuantity != quantity)
-                    {
-                        link.TargetQuantity = quantity;
-                        dirty = true;
-                    }
+                    if (dirty && ClaimSync(link))
+                        batch.Add(link.SyncRequest);
                 }
-                if (dirty)
-                    EnqueueLinkSync(link);
+            }
+            finally
+            {
+                batch.Wake();
             }
         }
 
@@ -1118,7 +1288,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private void RequestLinkCancel(OrderLink link)
         {
             Order followerOrder = null;
-            lock (link.Gate)
+            lock (link)
             {
                 if (link.IsTerminal)
                     return;
@@ -1167,7 +1337,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             if (orderState == OrderState.Filled)
             {
-                lock (link.Gate)
+                lock (link)
                 {
                     link.IsFilled = true;
                     link.IsTerminal = true;
@@ -1194,7 +1364,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             else if (orderState == OrderState.Cancelled || orderState == OrderState.Rejected)
             {
-                lock (link.Gate)
+                lock (link)
                     link.IsTerminal = true;
 
                 if (orderState == OrderState.Rejected && link.IsExit)
@@ -1337,7 +1507,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             _linksByMasterFollower.TryRemove(new LinkKey(link.MasterOrderId, link.Follower.AccountName), out removed);
 
             Order followerOrder;
-            lock (link.Gate)
+            lock (link)
                 followerOrder = link.FollowerOrder;
             if (followerOrder != null)
             {
@@ -1453,12 +1623,17 @@ namespace NinjaTrader.NinjaScript.AddOns
             return MarketPosition.Flat;
         }
 
+        private bool ClaimSync(OrderLink link)
+        {
+            return !_isDisposed && Interlocked.Exchange(ref link.SyncQueued, 1) == 0;
+        }
+
         private void EnqueueLinkSync(OrderLink link)
         {
-            if (_isDisposed || Interlocked.Exchange(ref link.SyncQueued, 1) != 0)
+            if (!ClaimSync(link))
                 return;
-            link.Queue.Requests.Enqueue(link.SyncRequest);
-            link.Queue.Signal.Set();
+            link.SyncRequest.Batch = null;
+            link.Queue.Post(link.SyncRequest);
         }
 
         private void UpdateLatencyProbe(Order order, OrderState orderState, long nowTicks)
@@ -1552,7 +1727,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private void AbandonUnsubmittedLink(OrderLink link)
         {
             Order followerOrder;
-            lock (link.Gate)
+            lock (link)
             {
                 link.IsTerminal = true;
                 followerOrder = link.FollowerOrder;
@@ -1584,7 +1759,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 double stopPrice = 0;
                 int quantity = 0;
                 bool abandoned = false;
-                lock (link.Gate)
+                lock (link)
                 {
                     if (link.CancelRequested || link.IsTerminal)
                     {
@@ -1619,7 +1794,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     Core.Globals.MaxDate,
                     null);
 
-                lock (link.Gate)
+                lock (link)
                     link.FollowerOrder = followerOrder;
                 _linksByFollowerOrderId[followerOrder.Id] = link;
 
@@ -1631,7 +1806,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
                 lock (link.Queue.SubmitGate)
                 {
-                    lock (link.Gate)
+                    lock (link)
                     {
                         if (_isDisposed || link.CancelRequested || link.IsTerminal)
                             abandoned = true;
@@ -1653,7 +1828,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
                 bool cancelNow = false;
                 bool resync = false;
-                lock (link.Gate)
+                lock (link)
                 {
                     link.IsSubmitted = true;
                     if (link.CancelRequested)
@@ -1674,7 +1849,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             catch (Exception ex)
             {
                 Trace.WriteLine("REPEATER9000 follower copy failed: " + ex);
-                lock (link.Gate)
+                lock (link)
                     link.IsTerminal = true;
                 if (!link.IsExit)
                     RemoveActiveEntryLink(link.ScopeKey);
@@ -1702,7 +1877,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             double stopPrice;
             int quantity;
 
-            lock (link.Gate)
+            lock (link)
             {
                 if (link.IsTerminal || link.FollowerOrder == null || !link.IsSubmitted)
                     return;
@@ -1789,22 +1964,14 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             try
             {
-                while (!queue.IsCompleted)
+                CopyRequest request;
+                while ((request = queue.Take()) != null)
                 {
-                    CopyRequest request;
-                    if (!queue.Requests.TryDequeue(out request))
-                    {
-                        queue.Signal.Reset();
-                        // Re-check after the reset: a request or a stop may have just been signalled.
-                        if (!queue.Requests.IsEmpty || queue.IsCompleted)
-                            queue.Signal.Set();
-                        else
-                            queue.Signal.Wait();
-                        continue;
-                    }
-
                     try
                     {
+                        // Help wake the rest of this request's batch before doing our own work.
+                        if (request.Batch != null)
+                            request.Batch.Help();
                         if (!_isDisposed)
                         {
                             if (request.IsCreate)
@@ -1834,8 +2001,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 try
                 {
-                    queue.IsCompleted = true;
-                    queue.Signal.Set();
+                    queue.Stop();
                 }
                 catch (Exception ex)
                 {
