@@ -3,3 +3,4 @@ obj/
 Engine/Gen/
 .src/
 results*.md
+.run.lock

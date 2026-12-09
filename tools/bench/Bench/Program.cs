@@ -380,16 +380,24 @@ static class Program
         HarnessPaths.Base = Path.Combine(Path.GetTempPath(), "r9k-probe-" + Process.GetCurrentProcess().Id);
         var capture = new Capture();
         Trace.Listeners.Add(capture);
-        return args[0] switch
+        try
         {
-            "parity" => Parity(capture, args.Length > 1 ? args[1] : "Candidate",
-                args.Length > 2 ? double.Parse(args[2], CultureInfo.InvariantCulture) : 0),
-            "warmup" => Warmup(capture),
-            "bench" => Bench(args[1], int.Parse(args[2]), double.Parse(args[3], CultureInfo.InvariantCulture), int.Parse(args[4]),
-                args.Length > 5 ? int.Parse(args[5]) : 0, args.Length > 6 && args[6] == "1",
-                args.Length > 7 ? int.Parse(args[7]) : 0, args.Length > 8 ? Convert.ToInt64(args[8], 16) : 0),
-            _ => 2,
-        };
+            return args[0] switch
+            {
+                "parity" => Parity(capture, args.Length > 1 ? args[1] : "Candidate",
+                    args.Length > 2 ? double.Parse(args[2], CultureInfo.InvariantCulture) : 0),
+                "warmup" => Warmup(capture),
+                "bench" => Bench(args[1], int.Parse(args[2]), double.Parse(args[3], CultureInfo.InvariantCulture), int.Parse(args[4]),
+                    args.Length > 5 ? int.Parse(args[5]) : 0, args.Length > 6 && args[6] == "1",
+                    args.Length > 7 ? int.Parse(args[7]) : 0, args.Length > 8 ? Convert.ToInt64(args[8], 16) : 0),
+                _ => 2,
+            };
+        }
+        finally
+        {
+            // The simulated documents folder (settings, latency-probe csv) is per process.
+            try { Directory.Delete(HarnessPaths.Base, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
     }
 
     // Constructs the candidate, lets the background warm-up finish, prints any trace lines.
