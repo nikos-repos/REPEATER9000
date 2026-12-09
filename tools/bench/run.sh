@@ -14,10 +14,15 @@
 # apiUs: simulated duration of every account call (0 = instant).
 # runs in one checkout take turns: they share its build outputs.
 set -euo pipefail
+# The lock lives in a `flock -o` parent, never in this script's descriptors, so a
+# process that outlives a run (a build server, say) cannot keep holding it.
+if [ -z "${RUN_SH_LOCKED:-}" ]; then
+  exec env RUN_SH_LOCKED=1 flock -o "$(dirname "$0")/.run.lock" "$0" "$@"
+fi
 cd "$(dirname "$0")"
 export PATH="$HOME/.dotnet:$PATH" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 MSBUILDDISABLENODEREUSE=1 DOTNET_CLI_USE_MSBUILD_SERVER=0
-exec 9>.run.lock
-flock 9
+# Builds leave no compiler server running in the background.
+BUILD_FLAGS="-c Release -v q -nologo -nodeReuse:false -p:UseSharedCompilation=false"
 
 # Materialize a source spec (path or git:<rev>) as a file; print its path.
 src() {
@@ -62,7 +67,7 @@ build() {
     v="ALT$i"
     if [ -n "${!v:-}" ]; then python3 extract.py "$(src "${!v}" "alt$i")" "Alt$i" "Engine/Gen/Alt$i.cs"; fi
   done
-  if ! out=$(dotnet build Bench/Bench.csproj -c Release -v q -nologo -nodeReuse:false -clp:NoSummary 2>&1); then
+  if ! out=$(dotnet build Bench/Bench.csproj $BUILD_FLAGS -clp:NoSummary 2>&1); then
     echo "$out" | grep -E 'error' | sort -u; exit 1
   fi
   echo "$out" | grep -E 'warning CS' | sort -u || true
@@ -75,7 +80,7 @@ case "$cmd" in
   winparity) build; win_run Bench/bin/Release/net48 Bench.exe parity Candidate "$@" ;;
   warmup) build; win_run Bench/bin/Release/net48 Bench.exe warmup ;;
   wake)
-    if ! out=$(dotnet build Wake/Wake.csproj -c Release -v q -nologo -nodeReuse:false 2>&1); then
+    if ! out=$(dotnet build Wake/Wake.csproj $BUILD_FLAGS 2>&1); then
       echo "$out" | grep -E 'error' | sort -u; exit 1
     fi
     win_run Wake/bin/Release/net48 Wake.exe
