@@ -491,9 +491,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         // kernel wake only when the worker is parked. Spinning before parking was
         // measured and loses: a spinning worker competes for the core with the
         // event thread and the other workers, so it is slower under load and burns
-        // CPU. ManualResetEventSlim is not used for that reason: its spin phase
-        // scales with the core count, burns milliseconds of CPU per follower after
-        // every event, and sleeps in 1 ms steps.
+        // CPU. ManualResetEventSlim is not used for the same reason: it spins before
+        // it blocks, and it blocks and wakes through a lock and Monitor.Wait/Pulse,
+        // which made waking 20 parked workers slower than an AutoResetEvent.
         private sealed class SubmitQueue
         {
             public const int Running = 0, Parked = 1;
