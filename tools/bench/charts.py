@@ -10,7 +10,7 @@ import pathlib
 import re
 import sys
 
-NAMES = ["original 4f80940", "round 1 9674b58", "round 2 9e849eb"]
+NAMES = ["original 4f80940", "round 1 3ac89a2", "round 2 9130567"]
 
 STYLE = """<style>
   .bg { fill: #ffffff; } .fg { fill: #1f2328; } .muted { fill: #59636e; }

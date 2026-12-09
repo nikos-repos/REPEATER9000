@@ -1,12 +1,12 @@
 # copier performance
 
-this page records how the copier got faster on the `perf-hillclimb` branch without changing what it does. across 12 trading scenarios, every account call, order event, final order, position and trace line matches the original, `4f80940`. the work landed in two commits, `9674b58` and `9e849eb`; the harness that checks behavior and measures speed is in `tools/bench` (`2f2e57d`).
+this page records how the copier got faster on the `perf-hillclimb` branch without changing what it does. across 12 trading scenarios, every account call, order event, final order, position and trace line matches the original, `4f80940`. the work landed in two commits, `3ac89a2` and `9130567`; the harness that checks behavior and measures speed is in `tools/bench` (`16d2dce`).
 
 latency on this page is the time from ninjatrader raising the master's order event to the moment the last follower's `Submit`, `Change` or `Cancel` call completes. all numbers come from simulated accounts on .net framework 4.8, ninjatrader's runtime: ninjatrader's own account code is obfuscated, so its real call cost is unknown.
 
 ## result
 
-| 20 followers | before (`4f80940`) | after (`9e849eb`) | speedup |
+| 20 followers | before (`4f80940`) | after (`9130567`) | speedup |
 |---|---|---|---|
 | first trade of the session | 8,990 µs | 183 µs | 49× |
 | copy, each account call taking 20 µs | 3,175 µs | 98 µs | 32× |
@@ -36,7 +36,7 @@ before, every follower's `Submit`, `Change` and `Cancel` ran under one lock shar
 
 ## what changed, in four ideas
 
-### 1. stop serializing followers (`9674b58`)
+### 1. stop serializing followers (`3ac89a2`)
 
 - the global `_submissionGate` became one gate per follower account (`SubmitQueue.SubmitGate`). calls to the same account stay serialized; calls to different accounts overlap.
 - shutdown keeps the old cutoff: `DisposeUnderGates` holds every account gate at once while it sets `_isDisposed`, and every account call re-checks `_isDisposed` under its gate.
@@ -54,7 +54,7 @@ flowchart TB
   before ~~~ after
 ```
 
-### 2. wake workers cheaply (`9e849eb`)
+### 2. wake workers cheaply (`9130567`)
 
 - workers no longer wait on `ManualResetEventSlim`. it spins before it blocks and blocks and wakes through a lock and `Monitor.Wait`/`Pulse`. a worker that runs dry now announces `Parked` with a full fence, re-checks its queue, and waits on an `AutoResetEvent`. a post pays for a kernel wake only when the worker is actually parked (`SubmitQueue.Post`, `SubmitQueue.Take`).
 - one order event that needs several followers queues all of their requests first, then wakes them through a `WorkBatch`: the event thread rings workers in order, and every worker it wakes rings the ones nobody has rung yet before doing its own work. the event thread's share of waking 20 workers fell to about 30 µs.
@@ -76,18 +76,18 @@ waking parked workers, measured on their own (`tools/bench/run.sh wake`, 2 ms id
 | `AutoResetEvent` (round 2) | 15.5 / 23.3 µs | 49.2 / 57.4 µs | 79.0 µs |
 | `WaitOnAddress` (tried) | 14.8 / 24.7 µs | 47.7 / 54.3 µs | 65.6 µs |
 
-### 3. compile before the first trade (`9674b58`, `9e849eb`)
+### 3. compile before the first trade (`3ac89a2`, `9130567`)
 
-- worker threads start when their route is built, not on the first copy (`9674b58`).
-- a background warm-up, `PrepareEventPath`, compiles the window class, its nested types and the generic collections it holds (`9674b58`). round 2 extends it to the collections' internal node and segment types, the default comparers of struct keys (built by reflection on first use: about 110 µs of the first copy) and the first `DateTime.UtcNow` call (about 8 µs) (`9e849eb`).
+- worker threads start when their route is built, not on the first copy (`3ac89a2`).
+- a background warm-up, `PrepareEventPath`, compiles the window class, its nested types and the generic collections it holds (`3ac89a2`). round 2 extends it to the collections' internal node and segment types, the default comparers of struct keys (built by reflection on first use: about 110 µs of the first copy) and the first `DateTime.UtcNow` call (about 8 µs) (`9130567`).
 - the first trade of a session went from 8,990 µs to 297 µs in round 1 and 183 µs in round 2.
 
-### 4. do less per follower (`9674b58`, `9e849eb`)
+### 4. do less per follower (`3ac89a2`, `9130567`)
 
-- links are keyed by a `LinkKey` struct instead of a `"id|follower"` string, and deduplicated with one `TryAdd` (`9674b58`, `9e849eb`).
-- each follower route caches its `follower|instrument` scope key, and each link carries it, so active-entry counting builds no strings and captures no closures (`9674b58`, `9e849eb`).
-- each link reuses one sync request, and a link is its own lock (`9674b58`, `9e849eb`).
-- latency-probe rows are formatted on the thread pool, not on the event thread (`9674b58`).
+- links are keyed by a `LinkKey` struct instead of a `"id|follower"` string, and deduplicated with one `TryAdd` (`3ac89a2`, `9130567`).
+- each follower route caches its `follower|instrument` scope key, and each link carries it, so active-entry counting builds no strings and captures no closures (`3ac89a2`, `9130567`).
+- each link reuses one sync request, and a link is its own lock (`3ac89a2`, `9130567`).
+- latency-probe rows are formatted on the thread pool, not on the event thread (`3ac89a2`).
 - pass 1 of a 20-follower copy fell from about 16 µs to about 12 µs after an idle market.
 
 ## every commit
@@ -97,16 +97,17 @@ measured together in one interleaved run (5 runs of each revision, 60 iterations
 | # | commit | change | copy µs | change µs | copy, 20 µs calls, µs | first trade µs | cpu ms/iter |
 |---|---|---|---|---|---|---|---|
 | 0 | `4f80940` | baseline | 111.7 | 94.6 | 3,175 | 8,990 | 6.0 |
-| 1 | `9674b58` | perf(copier): serialize submits per account and warm the event path | 95.3 | 81.8 | 125.5 | 297.2 | 10.9 |
-| 2 | `9e849eb` | perf(copier): park idle workers and fan out wake-ups | 65.9 | 53.5 | 97.9 | 183.1 | 0.8 |
-| 3 | `2f2e57d` | test(bench): add parity and speed harness for the copier | — | — | — | — | — |
-| 4 | `83ddbdf` | docs(copier): correct the ManualResetEventSlim notes | — | — | — | — | — |
+| 1 | `3ac89a2` | perf(copier): serialize submits per account and warm the event path | 95.3 | 81.8 | 125.5 | 297.2 | 10.9 |
+| 2 | `9130567` | perf(copier): park idle workers and fan out wake-ups | 65.9 | 53.5 | 97.9 | 183.1 | 0.8 |
+| 3 | `16d2dce` | test(bench): add parity and speed harness for the copier | — | — | — | — | — |
+| 4 | `0dcada7` | docs(copier): correct the ManualResetEventSlim comment | — | — | — | — | — |
+| 5 | `37babc9` | fix(bench): give each Windows run a private folder | — | — | — | — | — |
 
 round 1 raised cpu, most likely because all 20 workers now finished at the same moment and each spun in `ManualResetEventSlim` before blocking, where before most of them waited on the global lock. round 2 removed the spin.
 
 other configurations of the same run:
 
-| scenario | `4f80940` | `9674b58` | `9e849eb` |
+| scenario | `4f80940` | `3ac89a2` | `9130567` |
 |---|---|---|---|
 | 1 follower, copy | 28.6 µs | 29.8 µs | 26.6 µs |
 | 5 followers, copy | 51.1 µs | 47.0 µs | 41.7 µs |
@@ -155,7 +156,7 @@ other configurations of the same run:
 ```bash
 tools/bench/run.sh parity                  # behavior vs 4f80940 on .net 8
 tools/bench/run.sh winparity 30            # .net framework 4.8, 30 µs account calls
-BASE=git:4f80940 ALT1=git:9674b58 tools/bench/run.sh build
+BASE=git:4f80940 ALT1=git:3ac89a2 tools/bench/run.sh build
 VARIANTS=Baseline,Alt1,Candidate python3 tools/bench/compare.py 5 60 \
   1:0:20000 5:0:20000 20:0:20000 20:20:20000 20:0:20000:0:16 20:0:500 20:0:20000:1 > tools/bench/results.md
 python3 tools/bench/charts.py tools/bench/results.md docs/performance
