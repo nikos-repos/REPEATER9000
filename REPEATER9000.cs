@@ -1145,8 +1145,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             foreach (FollowerAccountData follower in followers)
             {
-                if (!string.IsNullOrEmpty(follower.AccountName))
-                    followerNames.Add(follower.AccountName);
+                if (string.IsNullOrEmpty(follower.AccountName)) continue;
+                followerNames.Add(follower.AccountName);
 
                 string leader = LeaderOf(follower, groups);
                 if (string.IsNullOrEmpty(leader)) continue;
@@ -1185,6 +1185,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             int flattened = 0;
             foreach (FollowerAccountData follower in followers)
             {
+                if (string.IsNullOrEmpty(follower.AccountName)) continue;
                 Account account;
                 if (!_accountCache.TryGetValue(follower.AccountName, out account)) continue;
                 try
