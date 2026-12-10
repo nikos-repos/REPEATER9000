@@ -2299,6 +2299,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         // concurrent.
         private sealed class OrderLinks
         {
+            // NinjaTrader cancels a filled order's OCO siblings within moments, so a
+            // sibling copied later than that cannot exist; the window only bounds the memory.
+            private static readonly long FillMemoryTicks = 10 * 60 * Stopwatch.Frequency;
+
             private readonly ConcurrentDictionary<LinkKey, OrderLink> _linksByMasterFollower =
                 new ConcurrentDictionary<LinkKey, OrderLink>();                                 // LinkKey(masterOrderId, followerName) -> link
             private readonly ConcurrentDictionary<long, OrderLink> _linksByFollowerOrderId =
@@ -2309,8 +2313,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 new ConcurrentDictionary<string, string>(StringComparer.Ordinal);              // masterOco|followerName -> follower OCO id
             private readonly ConcurrentDictionary<string, List<OrderLink>> _followerOcoGroups =
                 new ConcurrentDictionary<string, List<OrderLink>>(StringComparer.Ordinal);     // follower OCO id -> member links
-            private readonly ConcurrentDictionary<string, byte> _masterOcoFillSeen =
-                new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);                // master OCO ids that had a member fill
+            private readonly ConcurrentDictionary<string, long> _masterOcoFillSeen =
+                new ConcurrentDictionary<string, long>(StringComparer.Ordinal);                // master OCO ids and latest member-fill timestamps
+            private long _nextFillMemoryPurge; // Stopwatch ticks; the purge scan runs at most once a minute
 
             public bool IsEmpty
             {
@@ -2419,10 +2424,25 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return false;
             }
 
+            // Fill memory lives while follower OCO mappings of this master OCO exist.
+            // Remove drops it when the last mapping is dropped; otherwise it is purged
+            // only once it is older than FillMemoryTicks with no mapping left. The scan
+            // runs at most once a minute, so a master fill stays O(1).
             public void NoteMasterOcoFill(string masterOco)
             {
-                if (!string.IsNullOrEmpty(masterOco))
-                    _masterOcoFillSeen[masterOco] = 1;
+                if (string.IsNullOrEmpty(masterOco))
+                    return;
+
+                long now = Stopwatch.GetTimestamp();
+                _masterOcoFillSeen[masterOco] = now;
+                if (now < Volatile.Read(ref _nextFillMemoryPurge))
+                    return;
+                Volatile.Write(ref _nextFillMemoryPurge, now + FillMemoryTicks / 10);
+                foreach (KeyValuePair<string, long> pair in _masterOcoFillSeen)
+                {
+                    if (now - pair.Value > FillMemoryTicks && !HasFollowerOcoMappings(pair.Key))
+                        ((ICollection<KeyValuePair<string, long>>)_masterOcoFillSeen).Remove(pair);
+                }
             }
 
             public bool MasterOcoFilled(string masterOco)
@@ -2479,7 +2499,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                                 link.MasterOco + "|" + link.FollowerName, out followerOco);
                             if (!HasFollowerOcoMappings(link.MasterOco))
                             {
-                                byte fillSeen;
+                                long fillSeen;
                                 _masterOcoFillSeen.TryRemove(link.MasterOco, out fillSeen);
                             }
                         }
