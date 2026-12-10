@@ -116,6 +116,10 @@ namespace NinjaTrader.NinjaScript.AddOns
     [Serializable]
     public class Repeater9000Settings
     {
+        private static readonly string SettingsFilePath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            "NinjaTrader 8", "Repeater9000Settings.xml");
+
         public bool LatencyProbeEnabled { get; set; }
         public List<FollowerAccountData> Followers { get; set; }
         public List<FollowerGroupData> Groups { get; set; }
@@ -126,9 +130,44 @@ namespace NinjaTrader.NinjaScript.AddOns
             Followers = new List<FollowerAccountData>();
             Groups = new List<FollowerGroupData>();
         }
+
+        // False when nothing was saved yet. A file holding a nil root loads as null.
+        public static bool TryLoad(out Repeater9000Settings settings)
+        {
+            settings = null;
+            if (!File.Exists(SettingsFilePath))
+                return false;
+
+            XmlSerializer serializer = new XmlSerializer(typeof(Repeater9000Settings));
+            using (StreamReader reader = new StreamReader(SettingsFilePath))
+            {
+                settings = (Repeater9000Settings)serializer.Deserialize(reader);
+            }
+            return true;
+        }
+
+        // Written to a temporary file first, then swapped in for the saved one.
+        public void Save()
+        {
+            string directory = Path.GetDirectoryName(SettingsFilePath);
+            if (!string.IsNullOrEmpty(directory))
+                Directory.CreateDirectory(directory);
+            string temporaryPath = SettingsFilePath + ".tmp";
+            XmlSerializer serializer = new XmlSerializer(typeof(Repeater9000Settings));
+            using (StreamWriter writer = new StreamWriter(temporaryPath))
+            {
+                serializer.Serialize(writer, this);
+            }
+            if (File.Exists(SettingsFilePath))
+                File.Replace(temporaryPath, SettingsFilePath, null);
+            else
+                File.Move(temporaryPath, SettingsFilePath);
+        }
     }
 
     #endregion
+
+    #region Add-on
 
     public class Repeater9000Addon : AddOnBase
     {
@@ -233,43 +272,19 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
     }
 
+    #endregion
+
+    #region Window
+
+    // Layout, dialogs, edit rules and status text. Everything that runs on order
+    // events belongs to the copier; the window only configures it.
     public class Repeater9000Window : Window
     {
         #region Fields
 
-        private static readonly string SettingsFilePath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-            "NinjaTrader 8", "Repeater9000Settings.xml");
-        private static readonly string LatencyProbeFilePath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-            "NinjaTrader 8", "Repeater9000LatencyProbe.csv");
-        private static readonly object LatencyProbeFileLock = new object();
-        private const string LatencyProbeHeader = "RecordedUtc,OrderId,Follower,OrderState,MasterExecutionReceivedUtc,OrderCreatedUtc,BeforeSubmitUtc,AfterSubmitUtc,FollowerOrderUpdateUtc,MasterExecutionReceivedTicks,OrderCreatedTicks,BeforeSubmitTicks,AfterSubmitTicks,FollowerOrderUpdateTicks,OrderCreateDelayMs,SubmitDelayMs,SubmitCallMs,OrderUpdateDelayMs,FillDelayMs";
-
+        private readonly Repeater9000Copier _copier;
         private ObservableCollection<FollowerAccountData> _followers;
         private ObservableCollection<FollowerGroupData> _groups;
-        private Dictionary<string, Account> _accountCache;
-        private ConcurrentDictionary<long, PendingOrderInfo> _pendingOrders;
-        private Dictionary<string, SubmitQueue> _submitQueues; // follower name -> worker; window thread only
-
-        // _copiedLeaderOrders only deduplicates the initial copy of a master order.
-        // It never suppresses later change/cancel/fill mirroring - that flows
-        // through the link maps below.
-        private ConcurrentDictionary<long, byte> _copiedLeaderOrders;
-
-        // Master-to-follower order mirroring state. All maps are touched from
-        // account event threads and submit workers, so they are concurrent.
-        private ConcurrentDictionary<LinkKey, OrderLink> _linksByMasterFollower;   // LinkKey(masterOrderId, followerName) -> link
-        private ConcurrentDictionary<long, OrderLink> _linksByFollowerOrderId;     // follower order id -> link
-        private ConcurrentDictionary<long, List<OrderLink>> _linksByMasterOrderId; // master order id -> all follower links
-        private ConcurrentDictionary<string, string> _followerOcoByMasterOco;      // masterOco|followerName -> follower OCO id
-        private ConcurrentDictionary<string, List<OrderLink>> _followerOcoGroups;  // follower OCO id -> member links
-        private ConcurrentDictionary<string, byte> _masterOcoFillSeen;             // master OCO ids that had a member fill
-        private ConcurrentDictionary<string, int> _activeEntryLinks;               // followerName|instrument -> live copied entry count
-        private ConcurrentDictionary<string, long> _recentEntryFills;              // followerName|instrument -> last entry fill ticks
-
-        private volatile Dictionary<string, FollowerCopyRoute[]> _leaderRoutesByName;
-        private volatile Dictionary<string, FollowerAccountData> _followersByName;
 
         // UI Elements
         private Button _enableCopyingButton;
@@ -279,269 +294,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         private TextBlock _selectionTextBlock;
         private TextBlock _statusTextBlock;
 
-        private bool _isCopyingEnabled;
-        private bool _isLatencyProbeEnabled;
         private bool _isLoadingSettings;
-        private volatile bool _isDisposed;
         private bool _isShuttingDown;
-
-        private struct PendingOrderInfo
-        {
-            public readonly string FollowerName;
-            public readonly long MasterReceivedTimestamp;
-            public readonly long OrderCreatedTimestamp;
-            public readonly long BeforeSubmitTimestamp;
-            public readonly long AfterSubmitTimestamp;
-            public readonly DateTime MasterReceivedUtc;
-
-            public PendingOrderInfo(string followerName, long masterReceivedTimestamp,
-                long orderCreatedTimestamp, long beforeSubmitTimestamp, long afterSubmitTimestamp,
-                DateTime masterReceivedUtc)
-            {
-                FollowerName = followerName;
-                MasterReceivedTimestamp = masterReceivedTimestamp;
-                OrderCreatedTimestamp = orderCreatedTimestamp;
-                BeforeSubmitTimestamp = beforeSubmitTimestamp;
-                AfterSubmitTimestamp = afterSubmitTimestamp;
-                MasterReceivedUtc = masterReceivedUtc;
-            }
-        }
-
-        private sealed class FollowerCopyRoute
-        {
-            public readonly FollowerAccountData Follower;
-            public readonly Account Account;
-            public readonly SubmitQueue Queue;
-            private Tuple<Instrument, string> _scopeKey; // last instrument's key; immutable, so races only miss
-
-            public FollowerCopyRoute(FollowerAccountData follower, Account account, SubmitQueue queue)
-            {
-                Follower = follower;
-                Account = account;
-                Queue = queue;
-            }
-
-            public string ScopeKey(Instrument instrument)
-            {
-                Tuple<Instrument, string> entry = _scopeKey;
-                if (entry == null || !ReferenceEquals(entry.Item1, instrument))
-                    _scopeKey = entry = Tuple.Create(instrument, FollowerScopeKey(Follower.AccountName, instrument));
-                return entry.Item2;
-            }
-        }
-
-        // One mapped follower order per master order per follower account. The
-        // master ATM is the source of truth; the link carries the latest master
-        // state (Target*) that the follower order must converge to. The link is
-        // its own lock: lock (link) guards FollowerOrder and the Target* fields.
-        private sealed class OrderLink
-        {
-            public readonly Account MasterAccount;
-            public readonly long MasterOrderId;
-            public readonly string MasterOco;
-            public readonly FollowerAccountData Follower;
-            public readonly Account FollowerAccount;
-            public readonly Instrument Instrument;
-            public readonly OrderAction OrderAction;
-            public readonly OrderType OrderType;
-            public readonly TimeInForce TimeInForce;
-            public readonly string FollowerOco;
-            public readonly string ScopeKey;         // FollowerScopeKey(follower, instrument)
-            public readonly bool IsExit;
-            public readonly SubmitQueue Queue;       // the follower's submit worker
-            public readonly CopyRequest SyncRequest; // reused: SyncQueued allows one in flight
-
-            public Order FollowerOrder;          // assigned once by the submit worker (under the lock)
-            public volatile bool IsSubmitted;
-            public volatile bool CancelRequested;
-            public volatile bool IsTerminal;     // follower order reached a terminal state
-            public volatile bool IsFilled;       // follower order fully filled
-            public volatile bool MasterTerminal; // master order filled/cancelled/rejected
-            public int SyncQueued;
-
-            public double TargetLimitPrice;      // master-side values, under the lock
-            public double TargetStopPrice;
-            public int TargetQuantity;           // follower-scaled quantity, under the lock
-
-            public OrderLink(Account masterAccount, long masterOrderId, string masterOco,
-                FollowerCopyRoute route, string scopeKey, Instrument instrument,
-                OrderAction orderAction, OrderType orderType, TimeInForce timeInForce,
-                string followerOco, bool isExit, int quantity, double limitPrice, double stopPrice)
-            {
-                MasterAccount = masterAccount;
-                MasterOrderId = masterOrderId;
-                MasterOco = masterOco;
-                Follower = route.Follower;
-                FollowerAccount = route.Account;
-                Instrument = instrument;
-                OrderAction = orderAction;
-                OrderType = orderType;
-                TimeInForce = timeInForce;
-                FollowerOco = followerOco;
-                ScopeKey = scopeKey;
-                IsExit = isExit;
-                Queue = route.Queue;
-                SyncRequest = new CopyRequest(this);
-                TargetQuantity = quantity;
-                TargetLimitPrice = limitPrice;
-                TargetStopPrice = stopPrice;
-            }
-        }
-
-        private sealed class CopyRequest
-        {
-            public readonly OrderLink Link;
-            public readonly bool IsCreate;
-            public readonly long MasterReceivedTicks;
-            public readonly DateTime MasterReceivedUtc;
-            public WorkBatch Batch; // the batch it was last posted in; null for a single post
-
-            public CopyRequest(OrderLink link, long masterReceivedTicks,
-                DateTime masterReceivedUtc)
-            {
-                Link = link;
-                IsCreate = true;
-                MasterReceivedTicks = masterReceivedTicks;
-                MasterReceivedUtc = masterReceivedUtc;
-            }
-
-            public CopyRequest(OrderLink link)
-            {
-                Link = link;
-                IsCreate = false;
-            }
-        }
-
-        // Requests for several followers raised by one order event. All of them are
-        // queued before any worker is woken; the posting thread then rings the
-        // workers in order and every worker it wakes helps ring the rest, so N
-        // parked workers are awake after a few wake latencies instead of N
-        // back-to-back kernel calls on NinjaTrader's event thread.
-        private sealed class WorkBatch
-        {
-            private readonly SubmitQueue[] _queues; // capacity = most requests the caller can add
-            private int _count;
-            private int _next;
-            private volatile bool _armed;
-
-            public WorkBatch(int capacity)
-            {
-                _queues = new SubmitQueue[capacity];
-            }
-
-            public void Add(CopyRequest request)
-            {
-                request.Batch = this;
-                request.Link.Queue.Requests.Enqueue(request);
-                _queues[_count++] = request.Link.Queue;
-            }
-
-            // Posting thread, after the last Add.
-            public void Wake()
-            {
-                _armed = true;
-                Help();
-            }
-
-            // Rings every worker nobody has rung yet; woken workers call it too.
-            public void Help()
-            {
-                if (!_armed)
-                    return;
-                int i;
-                while ((i = Interlocked.Increment(ref _next) - 1) < _count)
-                    _queues[i].WakeIfParked();
-            }
-        }
-
-        // Allocation-free key for _linksByMasterFollower (master order id, follower name).
-        private struct LinkKey : IEquatable<LinkKey>
-        {
-            private readonly long _masterOrderId;
-            private readonly string _followerName;
-
-            public LinkKey(long masterOrderId, string followerName)
-            {
-                _masterOrderId = masterOrderId;
-                _followerName = followerName;
-            }
-
-            public bool Equals(LinkKey other)
-            {
-                return _masterOrderId == other._masterOrderId &&
-                    string.Equals(_followerName, other._followerName, StringComparison.Ordinal);
-            }
-
-            public override bool Equals(object obj)
-            {
-                return obj is LinkKey && Equals((LinkKey)obj);
-            }
-
-            public override int GetHashCode()
-            {
-                return _masterOrderId.GetHashCode() ^ _followerName.GetHashCode();
-            }
-        }
-
-        // One per follower account, created with its route on the window thread.
-        // SubmitGate serializes that account's API calls (never across accounts,
-        // so one follower's slow Submit cannot stall every other copy).
-        //
-        // A worker that runs dry parks on a kernel event at once; Post pays for a
-        // kernel wake only when the worker is parked. Spinning before parking was
-        // measured and loses: a spinning worker competes for the core with the
-        // event thread and the other workers, so it is slower under load and burns
-        // CPU. ManualResetEventSlim is not used for the same reason: it spins before
-        // it blocks, and it blocks and wakes through a lock and Monitor.Wait/Pulse,
-        // which made waking 20 parked workers slower than an AutoResetEvent.
-        private sealed class SubmitQueue
-        {
-            public const int Running = 0, Parked = 1;
-
-            public readonly ConcurrentQueue<CopyRequest> Requests = new ConcurrentQueue<CopyRequest>();
-            public readonly object SubmitGate = new object();
-            public volatile bool IsCompleted;
-            public int State; // Running or Parked; written only by the worker
-            private readonly AutoResetEvent _wake = new AutoResetEvent(false);
-
-            public void Post(CopyRequest request)
-            {
-                Requests.Enqueue(request); // interlocked: ordered before the State read
-                WakeIfParked();
-            }
-
-            // The caller must have enqueued (or seen enqueued) the request first.
-            public void WakeIfParked()
-            {
-                if (Volatile.Read(ref State) == Parked)
-                    _wake.Set();
-            }
-
-            public void Stop()
-            {
-                IsCompleted = true;
-                _wake.Set();
-            }
-
-            // Blocks until a request arrives; null once stopped.
-            public CopyRequest Take()
-            {
-                CopyRequest request;
-                while (!IsCompleted)
-                {
-                    if (Requests.TryDequeue(out request))
-                        return request;
-
-                    // Full fence before the re-check pairs with Post: either Post sees
-                    // Parked and wakes us, or we see its request and skip the wait.
-                    Interlocked.Exchange(ref State, Parked);
-                    if (Requests.IsEmpty && !IsCompleted)
-                        _wake.WaitOne();
-                    Volatile.Write(ref State, Running);
-                }
-                return null;
-            }
-        }
 
         #endregion
 
@@ -559,42 +313,17 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             _followers = new ObservableCollection<FollowerAccountData>();
             _groups = new ObservableCollection<FollowerGroupData>();
-            _accountCache = new Dictionary<string, Account>(StringComparer.Ordinal);
-            _pendingOrders = new ConcurrentDictionary<long, PendingOrderInfo>();
-            _submitQueues = new Dictionary<string, SubmitQueue>(StringComparer.Ordinal);
-            _copiedLeaderOrders = new ConcurrentDictionary<long, byte>();
-            _linksByMasterFollower = new ConcurrentDictionary<LinkKey, OrderLink>();
-            _linksByFollowerOrderId = new ConcurrentDictionary<long, OrderLink>();
-            _linksByMasterOrderId = new ConcurrentDictionary<long, List<OrderLink>>();
-            _followerOcoByMasterOco = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
-            _followerOcoGroups = new ConcurrentDictionary<string, List<OrderLink>>(StringComparer.Ordinal);
-            _masterOcoFillSeen = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
-            _activeEntryLinks = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
-            _recentEntryFills = new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
-            _leaderRoutesByName = new Dictionary<string, FollowerCopyRoute[]>(StringComparer.Ordinal);
-            _followersByName = new Dictionary<string, FollowerAccountData>(StringComparer.Ordinal);
+            _copier = new Repeater9000Copier(message => Dispatcher.InvokeAsync(() => UpdateStatus(message)));
 
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                // Best effort: anything not prepared just JITs on its first call.
-                try
-                {
-                    PrepareEventPath();
-                }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine("REPEATER9000 warm-up failed: " + ex);
-                }
-            });
             InitializeUI();
             LoadSettings();
             try
             {
-                CacheAccounts();
-                RebuildFollowerMap();
-                if (_isLatencyProbeEnabled)
+                _copier.RefreshAccounts();
+                _copier.Configure(_followers, _groups);
+                if (_copier.LatencyProbeEnabled)
                 {
-                    EnsureLatencyProbeFile();
+                    _copier.LatencyProbeEnabled = true; // turning the probe on creates its CSV; a probe that cannot write fails the window
                     UpdateStatus("Latency probe on");
                 }
                 else
@@ -604,102 +333,10 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             catch
             {
-                // Workers start with their routes: a window that fails to open must
-                // not leave them running (nothing would ever close it).
-                StopSubmitWorkers();
+                // A window that fails to open must not leave the copier subscribed or
+                // its workers running: nothing would ever close it.
+                _copier.Close();
                 throw;
-            }
-        }
-
-        // JIT the copier ahead of the first trade. Otherwise the first copy of the
-        // session compiles and loads, on the account event thread, this class, its
-        // nested types and every generic collection they hold (including the
-        // collections' own node and segment types), delaying every follower.
-        private static void PrepareEventPath()
-        {
-            const System.Reflection.BindingFlags members = System.Reflection.BindingFlags.DeclaredOnly |
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static |
-                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
-            List<Type> types = new List<Type>(typeof(Repeater9000Window).GetNestedTypes(members));
-            types.Add(typeof(Repeater9000Window));
-            HashSet<Type> seen = new HashSet<Type>(types);
-            int ownTypes = types.Count;
-            GC.KeepAlive(DateTime.UtcNow); // its first call pays a one-time setup (~10 us)
-            for (int t = 0; t < ownTypes; t++)
-            {
-                if (!types[t].ContainsGenericParameters)
-                    System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(types[t].TypeHandle);
-                foreach (System.Reflection.FieldInfo field in types[t].GetFields(members))
-                    AddGenericType(field.FieldType, types, seen);
-            }
-
-            foreach (Type type in types)
-            {
-                if (type.ContainsGenericParameters)
-                    continue;
-                RuntimeTypeHandle[] instantiation = null;
-                if (type.IsGenericType)
-                {
-                    Type[] arguments = type.GetGenericArguments();
-                    instantiation = new RuntimeTypeHandle[arguments.Length];
-                    for (int i = 0; i < arguments.Length; i++)
-                        instantiation[i] = arguments[i].TypeHandle;
-                }
-
-                List<System.Reflection.MethodBase> methods =
-                    new List<System.Reflection.MethodBase>(type.GetMethods(members));
-                methods.AddRange(type.GetConstructors(members));
-                foreach (System.Reflection.MethodBase method in methods)
-                {
-                    if (method.IsAbstract || method.ContainsGenericParameters)
-                        continue;
-                    try
-                    {
-                        System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(method.MethodHandle, instantiation);
-                    }
-                    catch (Exception)
-                    {
-                        // Best effort: a method that cannot be prepared JITs on its first call.
-                    }
-                }
-            }
-        }
-
-        // A closed generic type (or array of one) plus its generic definition's nested
-        // types closed over the same arguments: dictionary nodes, queue segments.
-        private static void AddGenericType(Type type, List<Type> types, HashSet<Type> seen)
-        {
-            while (type.IsArray)
-                type = type.GetElementType();
-            if (!type.IsGenericType || type.ContainsGenericParameters || !seen.Add(type))
-                return;
-            types.Add(type);
-            Type[] arguments = type.GetGenericArguments();
-
-            // Struct keys: the default comparer is built by reflection and JIT-compiled
-            // on first use (over 100 us on the first copy); build and prepare it now.
-            foreach (Type argument in arguments)
-            {
-                if (!argument.IsValueType)
-                    continue;
-                object comparer = typeof(EqualityComparer<>).MakeGenericType(argument)
-                    .GetProperty("Default").GetValue(null, null);
-                if (seen.Add(comparer.GetType()))
-                    types.Add(comparer.GetType());
-            }
-            foreach (Type nested in type.GetGenericTypeDefinition().GetNestedTypes(
-                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
-            {
-                if (!nested.IsGenericTypeDefinition || nested.GetGenericArguments().Length != arguments.Length)
-                    continue;
-                try
-                {
-                    AddGenericType(nested.MakeGenericType(arguments), types, seen);
-                }
-                catch (ArgumentException)
-                {
-                    // The nested type's constraints reject these arguments; skip it.
-                }
             }
         }
 
@@ -758,8 +395,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 40, 0)
             };
-            _latencyProbeCheckBox.Checked += (s, e) => { _isLatencyProbeEnabled = true; EnsureLatencyProbeFile(); if (!_isLoadingSettings) SaveSettings(); };
-            _latencyProbeCheckBox.Unchecked += (s, e) => { _isLatencyProbeEnabled = false; _pendingOrders.Clear(); if (!_isLoadingSettings) SaveSettings(); };
+            _latencyProbeCheckBox.Checked += (s, e) => { _copier.LatencyProbeEnabled = true; if (!_isLoadingSettings) SaveSettings(); };
+            _latencyProbeCheckBox.Unchecked += (s, e) => { _copier.LatencyProbeEnabled = false; if (!_isLoadingSettings) SaveSettings(); };
             advanced.Children.Add(_latencyProbeCheckBox);
             Button flatten = ActionButton("Flatten ALL", new SolidColorBrush(Color.FromRgb(175, 70, 35)));
             flatten.Click += OnFlattenAllClick;
@@ -878,7 +515,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private void OnCopyingButtonClick(object sender, RoutedEventArgs e)
         {
-            _isCopyingEnabled = !_isCopyingEnabled;
+            _copier.CopyingEnabled = !_copier.CopyingEnabled;
             UpdateAllStatuses();
             SaveSettings();
         }
@@ -899,26 +536,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         #region Account Management
 
-        private void CacheAccounts()
-        {
-            UnsubscribeFromAccountEvents();
-            _accountCache.Clear();
-            lock (Account.All)
-            {
-                foreach (Account account in Account.All)
-                {
-                    if (account.Connection != null && account.Connection.Status == ConnectionStatus.Connected)
-                    {
-                        _accountCache[account.Name] = account;
-                    }
-                }
-            }
-        }
-
         private void RefreshAccountCache()
         {
-            CacheAccounts();
-            RebuildFollowerMap();
+            _copier.RefreshAccounts();
+            _copier.Configure(_followers, _groups);
         }
 
         private List<string> GetNonFollowerAccounts()
@@ -930,7 +551,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
 
             List<string> result = new List<string>();
-            foreach (string name in _accountCache.Keys)
+            foreach (string name in _copier.AccountNames)
             {
                 if (!followerNames.Contains(name))
                     result.Add(name);
@@ -954,1239 +575,12 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
 
             List<string> result = new List<string>();
-            foreach (string name in _accountCache.Keys)
+            foreach (string name in _copier.AccountNames)
             {
                 if (!existingFollowers.Contains(name) && !leaderAccounts.Contains(name))
                     result.Add(name);
             }
             return result;
-        }
-
-        private bool IsAccountFollower(string accountName)
-        {
-            foreach (FollowerAccountData f in _followers)
-            {
-                if (f.AccountName == accountName)
-                    return true;
-            }
-            return false;
-        }
-
-        private void RefreshAccountEventSubscriptions()
-        {
-            UnsubscribeFromAccountEvents();
-
-            foreach (KeyValuePair<string, Account> pair in _accountCache)
-            {
-                if (_leaderRoutesByName.ContainsKey(pair.Key) || _followersByName.ContainsKey(pair.Key))
-                    pair.Value.OrderUpdate += OnOrderUpdate;
-            }
-        }
-
-        private void UnsubscribeFromAccountEvents()
-        {
-            foreach (Account account in _accountCache.Values)
-            {
-                try
-                {
-                    account.OrderUpdate -= OnOrderUpdate;
-                }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine("REPEATER9000 unsubscribe failed: " + ex);
-                }
-            }
-        }
-
-        #endregion
-
-        #region Event Handlers - Order Updates
-
-        private void CopyLeaderOrderToFollowers(Account account, Order order,
-            long masterReceivedTicks, DateTime masterReceivedUtc)
-        {
-            if (!_isCopyingEnabled || _isDisposed) return;
-            if (!_copiedLeaderOrders.TryAdd(order.Id, 0)) return;
-
-            FollowerCopyRoute[] routes;
-            if (!_leaderRoutesByName.TryGetValue(account.Name, out routes) || routes.Length == 0)
-                return;
-
-            Instrument instrument = order.Instrument;
-            bool isExit = IsExitOrder(account, order);
-            string masterOco = order.Oco ?? string.Empty;
-            double limitPrice = order.LimitPrice;
-            double stopPrice = order.StopPrice;
-            int leaderQuantity = order.Quantity;
-
-            // Pass 1: build and register every link before any submit can run,
-            // so master change/cancel events always find the mapping. The hand-off
-            // storage is reserved first: nothing follower-sized may be allocated
-            // between registering a link and posting its create.
-            List<OrderLink> links = new List<OrderLink>(routes.Length);
-            OrderLink[] toPost = new OrderLink[routes.Length];
-            int count = 0;
-            WorkBatch batch = new WorkBatch(routes.Length);
-            for (int i = 0; i < routes.Length; i++)
-            {
-                try
-                {
-                    FollowerCopyRoute route = routes[i];
-                    string followerName = route.Follower.AccountName;
-                    string scopeKey = route.ScopeKey(instrument);
-
-                    // Exits are copied whenever the follower has copied exposure to protect.
-                    bool copyable = !isExit || CanCopyExitToFollower(route, instrument, scopeKey);
-                    if (!copyable)
-                        continue;
-
-                    int quantity = leaderQuantity;
-                    if (quantity <= 0)
-                        continue;
-
-                    // One follower OCO id per master OCO group per follower.
-                    // Sibling stop/target copies share it, so the venue's own
-                    // OCO handling protects the bracket even if the copier lags.
-                    string followerOco = string.Empty;
-                    if (masterOco.Length > 0)
-                        followerOco = _followerOcoByMasterOco.GetOrAdd(
-                            masterOco + "|" + followerName, k => "RPT9K" + Guid.NewGuid().ToString("N"));
-
-                    OrderLink link = new OrderLink(account, order.Id, masterOco, route, scopeKey,
-                        instrument, order.OrderAction, order.OrderType, order.TimeInForce,
-                        followerOco, isExit, quantity, limitPrice, stopPrice);
-
-                    // At most one link per master order per follower account.
-                    if (!_linksByMasterFollower.TryAdd(new LinkKey(order.Id, followerName), link))
-                        continue;
-                    links.Add(link);
-                    toPost[count++] = link;
-
-                    if (followerOco.Length > 0)
-                    {
-                        List<OrderLink> group = _followerOcoGroups.GetOrAdd(followerOco,
-                            k => new List<OrderLink>());
-                        lock (group)
-                            group.Add(link);
-                    }
-
-                    if (!isExit)
-                        AddActiveEntryLink(scopeKey);
-                }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine("REPEATER9000 route copy failed: " + ex);
-                }
-            }
-
-            if (count == 0)
-                return;
-
-            _linksByMasterOrderId[order.Id] = links;
-
-            // Pass 2: hand off to the per-follower submit workers. Iterate the private
-            // array: once published, `links` shrinks as follower orders finish.
-            try
-            {
-                for (int i = 0; i < count; i++)
-                    batch.Add(new CopyRequest(toPost[i], masterReceivedTicks, masterReceivedUtc));
-            }
-            finally
-            {
-                batch.Wake(); // whatever was queued gets its wake, even if a later Add failed
-            }
-        }
-
-        private void OnOrderUpdate(object sender, OrderEventArgs e)
-        {
-            long nowTicks = Stopwatch.GetTimestamp();
-
-            if (_isDisposed) return;
-
-            Order order = e.Order;
-            if (order == null) return;
-
-            Account account = sender as Account;
-            if (account == null) return;
-
-            // Safety-critical mirroring runs first. Latency probe/UI work runs
-            // strictly afterwards so it can never delay an order action.
-            if (_leaderRoutesByName.ContainsKey(account.Name))
-                HandleMasterOrderUpdate(account, order, e, nowTicks);
-            else
-                HandleFollowerOrderUpdate(order, e);
-
-            UpdateLatencyProbe(order, e.OrderState, nowTicks);
-        }
-
-        private void HandleMasterOrderUpdate(Account account, Order order, OrderEventArgs e,
-            long masterReceivedTicks)
-        {
-            OrderState orderState = e.OrderState;
-            long masterOrderId = order.Id;
-
-            List<OrderLink> links;
-            if (!_linksByMasterOrderId.TryGetValue(masterOrderId, out links))
-            {
-                if (IsCopyableLeaderSubmission(orderState))
-                {
-                    if (_isCopyingEnabled && IsCopyableMasterOrder(order))
-                        CopyLeaderOrderToFollowers(account, order, masterReceivedTicks, DateTime.UtcNow);
-                    return;
-                }
-
-                if (orderState == OrderState.Cancelled || orderState == OrderState.Rejected ||
-                    orderState == OrderState.Filled)
-                {
-                    byte claimed;
-                    _copiedLeaderOrders.TryRemove(masterOrderId, out claimed);
-
-                    if (orderState == OrderState.Filled && !string.IsNullOrEmpty(order.Oco))
-                        _masterOcoFillSeen[order.Oco] = 1;
-
-                    // Fail closed: a master exit ended but no mapping exists for it
-                    // (e.g. the copier was restarted mid-trade). Cancel matching
-                    // unmanaged copied exits instead of guessing a remap.
-                    if (orderState != OrderState.Rejected && IsExitOrder(account, order))
-                        ReconcileUnmappedMasterExit(account, order);
-                }
-                return;
-            }
-
-            switch (orderState)
-            {
-                case OrderState.Accepted:
-                case OrderState.Working:
-                case OrderState.TriggerPending:
-                    MirrorMasterOrderChange(order, links);
-                    break;
-
-                case OrderState.Filled:
-                    HandleMasterOrderFilled(order, links);
-                    break;
-
-                case OrderState.Cancelled:
-                    HandleMasterOrderCancelled(order, links);
-                    break;
-
-                case OrderState.Rejected:
-                    CancelFollowerLinks(links);
-                    CancelFollowerOcoGroups(links);
-                    CleanupMasterOrder(masterOrderId);
-                    break;
-            }
-        }
-
-        // The master ATM moved a stop/target or changed quantity: converge the
-        // mapped follower orders via Account.Change. Never recreate the order.
-        private void MirrorMasterOrderChange(Order masterOrder, List<OrderLink> links)
-        {
-            double limitPrice = masterOrder.LimitPrice;
-            double stopPrice = masterOrder.StopPrice;
-            int masterQuantity = masterOrder.Quantity;
-
-            OrderLink[] snapshot = SnapshotLinks(links);
-            // Allocated before any target is written: once a target changes, nothing
-            // may fail before its sync is claimed and queued, or an identical later
-            // update would see no change and the follower would never converge.
-            WorkBatch batch = new WorkBatch(snapshot.Length);
-            try
-            {
-                for (int i = 0; i < snapshot.Length; i++)
-                {
-                    OrderLink link = snapshot[i];
-                    int quantity = masterQuantity;
-                    bool dirty = false;
-                    lock (link)
-                    {
-                        if (link.IsTerminal || link.CancelRequested)
-                            continue;
-                        if (link.TargetLimitPrice != limitPrice)
-                        {
-                            link.TargetLimitPrice = limitPrice;
-                            dirty = true;
-                        }
-                        if (link.TargetStopPrice != stopPrice)
-                        {
-                            link.TargetStopPrice = stopPrice;
-                            dirty = true;
-                        }
-                        if (quantity > 0 && link.TargetQuantity != quantity)
-                        {
-                            link.TargetQuantity = quantity;
-                            dirty = true;
-                        }
-                    }
-                    if (dirty && ClaimSync(link))
-                        batch.Add(link.SyncRequest);
-                }
-            }
-            finally
-            {
-                batch.Wake();
-            }
-        }
-
-        private void HandleMasterOrderFilled(Order masterOrder, List<OrderLink> links)
-        {
-            string masterOco = masterOrder.Oco;
-            if (!string.IsNullOrEmpty(masterOco))
-                _masterOcoFillSeen[masterOco] = 1;
-
-            // Follower copies of a filled master order stay working on purpose:
-            // the follower bracket resolves through its own fills and OCO. A
-            // follower stop is never cancelled just because the master filled.
-            OrderLink[] snapshot = SnapshotLinks(links);
-            for (int i = 0; i < snapshot.Length; i++)
-                snapshot[i].MasterTerminal = true;
-
-            CleanupMasterOrder(masterOrder.Id);
-        }
-
-        private void HandleMasterOrderCancelled(Order masterOrder, List<OrderLink> links)
-        {
-            string masterOco = masterOrder.Oco;
-            bool ocoSiblingFilled = !string.IsNullOrEmpty(masterOco) &&
-                _masterOcoFillSeen.ContainsKey(masterOco);
-
-            if (!ocoSiblingFilled)
-            {
-                // Genuine cancel (trader or ATM removed the order): mirror it.
-                CancelFollowerLinks(links);
-            }
-            else
-            {
-                // The master ATM cancelled this order because its OCO sibling
-                // filled. The follower bracket keeps protecting the follower
-                // position and resolves via its own OCO; only enforce the cancel
-                // where the follower's own sibling already filled.
-                OrderLink[] snapshot = SnapshotLinks(links);
-                for (int i = 0; i < snapshot.Length; i++)
-                {
-                    OrderLink link = snapshot[i];
-                    link.MasterTerminal = true;
-                    if (HasFilledFollowerSibling(link))
-                        RequestLinkCancel(link);
-                }
-            }
-            CleanupMasterOrder(masterOrder.Id);
-        }
-
-        private void CancelFollowerLinks(List<OrderLink> links)
-        {
-            OrderLink[] snapshot = SnapshotLinks(links);
-            for (int i = 0; i < snapshot.Length; i++)
-            {
-                snapshot[i].MasterTerminal = true;
-                RequestLinkCancel(snapshot[i]);
-            }
-        }
-
-        // Risk cancels are immediate: they run inline on the event thread, not
-        // through the submit queue. If the follower order is still being created
-        // the flag makes the worker fail it closed instead.
-        private void RequestLinkCancel(OrderLink link)
-        {
-            Order followerOrder = null;
-            lock (link)
-            {
-                if (link.IsTerminal)
-                    return;
-                link.CancelRequested = true;
-                if (link.FollowerOrder != null && link.IsSubmitted)
-                    followerOrder = link.FollowerOrder;
-            }
-
-            if (followerOrder != null)
-                TryCancelOrder(link, followerOrder);
-            else
-                EnqueueLinkSync(link);
-        }
-
-        private void TryCancelOrder(OrderLink link, Order order)
-        {
-            try
-            {
-                lock (link.Queue.SubmitGate)
-                {
-                    if (!_isDisposed && IsActiveOrderState(order.OrderState))
-                        link.FollowerAccount.Cancel(new Order[] { order });
-                }
-            }
-            catch (Exception ex)
-            {
-                Trace.WriteLine("REPEATER9000 cancel failed: " + ex);
-            }
-        }
-
-        private void CleanupMasterOrder(long masterOrderId)
-        {
-            List<OrderLink> links;
-            _linksByMasterOrderId.TryRemove(masterOrderId, out links);
-            byte claimed;
-            _copiedLeaderOrders.TryRemove(masterOrderId, out claimed);
-        }
-
-        private void HandleFollowerOrderUpdate(Order order, OrderEventArgs e)
-        {
-            OrderLink link;
-            if (!_linksByFollowerOrderId.TryGetValue(order.Id, out link))
-                return;
-
-            OrderState orderState = e.OrderState;
-
-            if (orderState == OrderState.Filled)
-            {
-                lock (link)
-                {
-                    link.IsFilled = true;
-                    link.IsTerminal = true;
-                }
-
-                if (link.IsExit)
-                {
-                    // Follower bracket cleanup must not wait for the master: if a
-                    // follower target fills before the master's, the sibling stop
-                    // is cancelled right here (the shared follower OCO id is the
-                    // venue-side backstop for the same case).
-                    CancelFollowerOcoSiblings(link);
-                    SweepFollowerExitsIfMasterFlat(link);
-                }
-                else
-                {
-                    // Bridge the gap between the entry fill and the position
-                    // becoming visible, so bracket copies are never skipped.
-                    _recentEntryFills[link.ScopeKey] = Stopwatch.GetTimestamp();
-                    RemoveActiveEntryLink(link.ScopeKey);
-                }
-
-                RemoveLink(link);
-            }
-            else if (orderState == OrderState.Cancelled || orderState == OrderState.Rejected)
-            {
-                lock (link)
-                    link.IsTerminal = true;
-
-                if (orderState == OrderState.Rejected && link.IsExit)
-                    CancelFollowerOcoSiblings(link);
-
-                if (!link.IsExit)
-                    RemoveActiveEntryLink(link.ScopeKey);
-
-                RemoveLink(link);
-            }
-        }
-
-        private void CancelFollowerOcoSiblings(OrderLink filledLink)
-        {
-            if (filledLink.FollowerOco.Length == 0)
-                return;
-
-            List<OrderLink> group;
-            if (!_followerOcoGroups.TryGetValue(filledLink.FollowerOco, out group))
-                return;
-
-            OrderLink[] members = SnapshotLinks(group);
-            for (int i = 0; i < members.Length; i++)
-            {
-                if (!ReferenceEquals(members[i], filledLink))
-                    RequestLinkCancel(members[i]);
-            }
-        }
-
-        private void CancelFollowerOcoGroups(List<OrderLink> links)
-        {
-            OrderLink[] snapshot = SnapshotLinks(links);
-            for (int i = 0; i < snapshot.Length; i++)
-                CancelFollowerOcoSiblings(snapshot[i]);
-        }
-
-        private bool HasFilledFollowerSibling(OrderLink link)
-        {
-            if (link.FollowerOco.Length == 0)
-                return false;
-
-            List<OrderLink> group;
-            if (!_followerOcoGroups.TryGetValue(link.FollowerOco, out group))
-                return false;
-
-            OrderLink[] members = SnapshotLinks(group);
-            for (int i = 0; i < members.Length; i++)
-            {
-                if (!ReferenceEquals(members[i], link) && members[i].IsFilled)
-                    return true;
-            }
-            return false;
-        }
-
-        // Fail closed: after a follower take profit fills and the master is flat,
-        // no copied exit whose bracket already resolved (its follower OCO group
-        // saw a fill, or it is a single-order mapping whose master order is gone)
-        // may stay working. Groups still protecting an open follower position are
-        // left alone. Slow-path reconciliation; runs only on a follower exit fill.
-        private void SweepFollowerExitsIfMasterFlat(OrderLink filledExit)
-        {
-            if (HasOpenPosition(filledExit.MasterAccount, filledExit.Instrument))
-                return;
-
-            string followerName = filledExit.Follower.AccountName;
-            string instrumentName = filledExit.Instrument.FullName;
-
-            foreach (KeyValuePair<long, OrderLink> pair in _linksByFollowerOrderId)
-            {
-                OrderLink link = pair.Value;
-                if (!link.IsExit || link.IsTerminal)
-                    continue;
-                if (!string.Equals(link.Follower.AccountName, followerName, StringComparison.Ordinal))
-                    continue;
-                if (link.Instrument.FullName != instrumentName)
-                    continue;
-
-                bool orphaned = link.FollowerOco.Length == 0
-                    ? link.MasterTerminal
-                    : HasFilledFollowerSibling(link);
-
-                if (orphaned)
-                    RequestLinkCancel(link);
-            }
-        }
-
-        // Fail closed: a master exit went terminal but we hold no mapping for it
-        // (e.g. copier restart). Cancel working copied exits we no longer manage.
-        private void ReconcileUnmappedMasterExit(Account masterAccount, Order masterOrder)
-        {
-            FollowerCopyRoute[] routes;
-            if (!_leaderRoutesByName.TryGetValue(masterAccount.Name, out routes))
-                return;
-
-            string instrumentName = masterOrder.Instrument != null
-                ? masterOrder.Instrument.FullName
-                : null;
-            if (instrumentName == null)
-                return;
-
-            for (int i = 0; i < routes.Length; i++)
-            {
-                Account followerAccount = routes[i].Account;
-                try
-                {
-                    List<Order> toCancel = null;
-                    lock (followerAccount.Orders)
-                    {
-                        foreach (Order followerOrder in followerAccount.Orders)
-                        {
-                            if (!IsActiveOrderState(followerOrder.OrderState)) continue;
-                            if (!IsExitOrder(followerAccount, followerOrder)) continue;
-                            if (!string.Equals(followerOrder.Name, "REPEATER9000", StringComparison.Ordinal)) continue;
-                            if (followerOrder.Instrument == null ||
-                                followerOrder.Instrument.FullName != instrumentName) continue;
-                            if (_linksByFollowerOrderId.ContainsKey(followerOrder.Id)) continue;
-
-                            if (toCancel == null)
-                                toCancel = new List<Order>();
-                            toCancel.Add(followerOrder);
-                        }
-                    }
-                    if (toCancel != null)
-                    {
-                        lock (routes[i].Queue.SubmitGate)
-                            if (!_isDisposed)
-                                followerAccount.Cancel(toCancel);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine("REPEATER9000 exit reconciliation failed: " + ex);
-                }
-            }
-        }
-
-        private void RemoveLink(OrderLink link)
-        {
-            OrderLink removed;
-            _linksByMasterFollower.TryRemove(new LinkKey(link.MasterOrderId, link.Follower.AccountName), out removed);
-
-            Order followerOrder;
-            lock (link)
-                followerOrder = link.FollowerOrder;
-            if (followerOrder != null)
-            {
-                OrderLink byId;
-                _linksByFollowerOrderId.TryRemove(followerOrder.Id, out byId);
-            }
-
-            List<OrderLink> masterLinks;
-            if (_linksByMasterOrderId.TryGetValue(link.MasterOrderId, out masterLinks))
-            {
-                lock (masterLinks)
-                    masterLinks.Remove(link);
-            }
-
-            // Filled links stay in their OCO group list as fill memory until the
-            // whole group is terminal; then the group record is dropped.
-            if (link.FollowerOco.Length > 0)
-            {
-                List<OrderLink> group;
-                if (_followerOcoGroups.TryGetValue(link.FollowerOco, out group))
-                {
-                    bool allTerminal = true;
-                    lock (group)
-                    {
-                        for (int i = 0; i < group.Count; i++)
-                        {
-                            if (!group[i].IsTerminal)
-                            {
-                                allTerminal = false;
-                                break;
-                            }
-                        }
-                    }
-                    if (allTerminal)
-                    {
-                        List<OrderLink> gone;
-                        _followerOcoGroups.TryRemove(link.FollowerOco, out gone);
-                        string followerOco;
-                        _followerOcoByMasterOco.TryRemove(
-                            link.MasterOco + "|" + link.Follower.AccountName, out followerOco);
-                        if (!HasFollowerOcoMappings(link.MasterOco))
-                        {
-                            byte fillSeen;
-                            _masterOcoFillSeen.TryRemove(link.MasterOco, out fillSeen);
-                        }
-                    }
-                }
-            }
-        }
-
-        private static OrderLink[] SnapshotLinks(List<OrderLink> links)
-        {
-            lock (links)
-                return links.ToArray();
-        }
-
-        private void AddActiveEntryLink(string scopeKey)
-        {
-            _activeEntryLinks.AddOrUpdate(scopeKey, 1, (k, current) => current + 1);
-        }
-
-        private void RemoveActiveEntryLink(string scopeKey)
-        {
-            int count = _activeEntryLinks.AddOrUpdate(scopeKey, 0, (k, current) => Math.Max(0, current - 1));
-            if (count == 0)
-                ((ICollection<KeyValuePair<string, int>>)_activeEntryLinks).Remove(
-                    new KeyValuePair<string, int>(scopeKey, 0));
-        }
-
-        // A master exit is only copied to followers that have copied exposure to
-        // protect: a live copied entry order or an open position. This keeps
-        // rejected/skipped followers from receiving naked exit orders.
-        private bool CanCopyExitToFollower(FollowerCopyRoute route, Instrument instrument, string key)
-        {
-            int activeEntries;
-            if (_activeEntryLinks.TryGetValue(key, out activeEntries) && activeEntries > 0)
-                return true;
-
-            long fillTicks;
-            if (_recentEntryFills.TryGetValue(key, out fillTicks))
-            {
-                if (TicksToMilliseconds(Stopwatch.GetTimestamp() - fillTicks) < 10000)
-                    return true;
-                ((ICollection<KeyValuePair<string, long>>)_recentEntryFills).Remove(
-                    new KeyValuePair<string, long>(key, fillTicks));
-            }
-
-            return HasOpenPosition(route.Account, instrument);
-        }
-
-        private static bool HasOpenPosition(Account account, Instrument instrument)
-        {
-            return GetMarketPosition(account, instrument) != MarketPosition.Flat;
-        }
-
-        private static MarketPosition GetMarketPosition(Account account, Instrument instrument)
-        {
-            try
-            {
-                string instrumentName = instrument.FullName;
-                foreach (Position position in account.Positions)
-                {
-                    if (position.MarketPosition != MarketPosition.Flat &&
-                        position.Instrument != null &&
-                        position.Instrument.FullName == instrumentName)
-                        return position.MarketPosition;
-                }
-            }
-            catch (Exception ex)
-            {
-                Trace.WriteLine("REPEATER9000 position lookup failed: " + ex);
-            }
-            return MarketPosition.Flat;
-        }
-
-        private bool ClaimSync(OrderLink link)
-        {
-            return !_isDisposed && Interlocked.Exchange(ref link.SyncQueued, 1) == 0;
-        }
-
-        private void EnqueueLinkSync(OrderLink link)
-        {
-            if (!ClaimSync(link))
-                return;
-            link.SyncRequest.Batch = null;
-            link.Queue.Post(link.SyncRequest);
-        }
-
-        private void UpdateLatencyProbe(Order order, OrderState orderState, long nowTicks)
-        {
-            if (orderState != OrderState.Cancelled && orderState != OrderState.Rejected &&
-                orderState != OrderState.PartFilled && orderState != OrderState.Filled)
-                return;
-
-            if (!_isLatencyProbeEnabled)
-                return;
-
-            long orderId = order.Id;
-            PendingOrderInfo pendingOrder;
-
-            if (orderState == OrderState.Cancelled || orderState == OrderState.Rejected ||
-                orderState == OrderState.Filled)
-            {
-                if (!_pendingOrders.TryRemove(orderId, out pendingOrder))
-                    return;
-            }
-            else if (!_pendingOrders.TryGetValue(orderId, out pendingOrder))
-                return;
-
-            WriteLatencyProbeAsync(pendingOrder, order, orderState, nowTicks);
-        }
-
-        private bool IsCopyableLeaderSubmission(OrderState orderState)
-        {
-            return orderState == OrderState.Submitted ||
-                orderState == OrderState.Accepted ||
-                orderState == OrderState.Working ||
-                orderState == OrderState.TriggerPending;
-        }
-
-        // Entries and ATM stop/target children are all copied; the child orders
-        // carry the master OCO that drives follower-side OCO assignment.
-        private static bool IsCopyableMasterOrder(Order order)
-        {
-            OrderAction action = order.OrderAction;
-            if (action != OrderAction.Buy && action != OrderAction.SellShort &&
-                action != OrderAction.Sell && action != OrderAction.BuyToCover)
-                return false;
-
-            OrderType type = order.OrderType;
-            return type == OrderType.Market || type == OrderType.Limit ||
-                type == OrderType.StopMarket || type == OrderType.StopLimit ||
-                type == OrderType.MIT;
-        }
-
-        // A master order is an exit only if it closes against the master's live
-        // position in that instrument. A Sell placed while flat is a short ENTRY
-        // (NT8 does not reliably use SellShort), so it must copy as an entry.
-        private static bool IsExitOrder(Account account, Order order)
-        {
-            OrderAction action = order.OrderAction;
-            if (action == OrderAction.BuyToCover)
-                return true;
-            if (action == OrderAction.SellShort)
-                return false;
-
-            MarketPosition position = GetMarketPosition(account, order.Instrument);
-            return action == OrderAction.Sell
-                ? position == MarketPosition.Long
-                : position == MarketPosition.Short;
-        }
-
-        private static bool IsActiveOrderState(OrderState state)
-        {
-            return state == OrderState.Submitted || state == OrderState.Accepted ||
-                state == OrderState.Working || state == OrderState.TriggerPending ||
-                state == OrderState.ChangePending || state == OrderState.ChangeSubmitted ||
-                state == OrderState.PartFilled;
-        }
-
-        private static string FollowerScopeKey(string followerName, Instrument instrument)
-        {
-            return followerName + "|" + instrument.FullName;
-        }
-
-        // .Keys is a locked point-in-time snapshot on purpose: a live enumeration can
-        // miss a mapping added and another removed mid-scan, and drop the fill memory.
-        private bool HasFollowerOcoMappings(string masterOco)
-        {
-            string prefix = masterOco + "|";
-            foreach (string key in _followerOcoByMasterOco.Keys)
-                if (key.StartsWith(prefix, StringComparison.Ordinal))
-                    return true;
-            return false;
-        }
-
-        private void AbandonUnsubmittedLink(OrderLink link)
-        {
-            Order followerOrder;
-            lock (link)
-            {
-                link.IsTerminal = true;
-                followerOrder = link.FollowerOrder;
-            }
-            if (!link.IsExit)
-                RemoveActiveEntryLink(link.ScopeKey);
-            if (followerOrder != null)
-            {
-                PendingOrderInfo pending;
-                _pendingOrders.TryRemove(followerOrder.Id, out pending);
-            }
-            RemoveLink(link);
-        }
-
-        private void CopyExecutionToFollower(CopyRequest request)
-        {
-            OrderLink link = request.Link;
-            FollowerAccountData follower = link.Follower;
-            Order followerOrder = null;
-
-            try
-            {
-                if (_isDisposed)
-                {
-                    AbandonUnsubmittedLink(link);
-                    return;
-                }
-                double limitPrice = 0;
-                double stopPrice = 0;
-                int quantity = 0;
-                bool abandoned = false;
-                lock (link)
-                {
-                    if (link.CancelRequested || link.IsTerminal)
-                    {
-                        link.IsTerminal = true;
-                        abandoned = true;
-                    }
-                    else
-                    {
-                        limitPrice = link.TargetLimitPrice;
-                        stopPrice = link.TargetStopPrice;
-                        quantity = link.TargetQuantity;
-                    }
-                }
-                if (abandoned)
-                {
-                    AbandonUnsubmittedLink(link);
-                    return;
-                }
-
-                long orderCreatedTicks = Stopwatch.GetTimestamp();
-                followerOrder = link.FollowerAccount.CreateOrder(
-                    link.Instrument,
-                    link.OrderAction,
-                    link.OrderType,
-                    OrderEntry.Automated,
-                    link.TimeInForce,
-                    quantity,
-                    limitPrice,
-                    stopPrice,
-                    link.FollowerOco,
-                    "REPEATER9000",
-                    Core.Globals.MaxDate,
-                    null);
-
-                lock (link)
-                    link.FollowerOrder = followerOrder;
-                _linksByFollowerOrderId[followerOrder.Id] = link;
-
-                long beforeSubmitTicks = Stopwatch.GetTimestamp();
-                if (_isLatencyProbeEnabled)
-                    _pendingOrders[followerOrder.Id] = new PendingOrderInfo(follower.AccountName,
-                        request.MasterReceivedTicks, orderCreatedTicks, beforeSubmitTicks,
-                        beforeSubmitTicks, request.MasterReceivedUtc);
-
-                lock (link.Queue.SubmitGate)
-                {
-                    lock (link)
-                    {
-                        if (_isDisposed || link.CancelRequested || link.IsTerminal)
-                            abandoned = true;
-                    }
-                    if (!abandoned)
-                        link.FollowerAccount.Submit(new Order[] { followerOrder });
-                }
-                if (abandoned)
-                {
-                    AbandonUnsubmittedLink(link);
-                    return;
-                }
-
-                long afterSubmitTicks = Stopwatch.GetTimestamp();
-                if (_isLatencyProbeEnabled)
-                    _pendingOrders[followerOrder.Id] = new PendingOrderInfo(follower.AccountName,
-                        request.MasterReceivedTicks, orderCreatedTicks, beforeSubmitTicks,
-                        afterSubmitTicks, request.MasterReceivedUtc);
-
-                bool cancelNow = false;
-                bool resync = false;
-                lock (link)
-                {
-                    link.IsSubmitted = true;
-                    if (link.CancelRequested)
-                        cancelNow = true;
-                    else if (link.TargetLimitPrice != limitPrice ||
-                        link.TargetStopPrice != stopPrice ||
-                        link.TargetQuantity != quantity)
-                        resync = true;
-                }
-
-                // The master may have moved or cancelled the order while this
-                // submit was in flight; converge before going back to the queue.
-                if (cancelNow)
-                    TryCancelOrder(link, followerOrder);
-                else if (resync)
-                    SyncFollowerOrder(link);
-            }
-            catch (Exception ex)
-            {
-                Trace.WriteLine("REPEATER9000 follower copy failed: " + ex);
-                lock (link)
-                    link.IsTerminal = true;
-                if (!link.IsExit)
-                    RemoveActiveEntryLink(link.ScopeKey);
-                if (followerOrder != null)
-                {
-                    PendingOrderInfo pending;
-                    _pendingOrders.TryRemove(followerOrder.Id, out pending);
-                }
-                RemoveLink(link);
-
-                string message = ex.Message;
-                Dispatcher.InvokeAsync(() => UpdateStatus(string.Format("Error copying to {0}: {1}", follower.AccountName, message)));
-            }
-        }
-
-        // Converge a mapped follower order to the master's latest state: cancel
-        // if the master went away, otherwise Change price/quantity in place.
-        private void SyncFollowerOrder(OrderLink link)
-        {
-            if (_isDisposed)
-                return;
-            Order followerOrder;
-            bool cancelRequested;
-            double limitPrice;
-            double stopPrice;
-            int quantity;
-
-            lock (link)
-            {
-                if (link.IsTerminal || link.FollowerOrder == null || !link.IsSubmitted)
-                    return;
-                followerOrder = link.FollowerOrder;
-                cancelRequested = link.CancelRequested;
-                limitPrice = link.TargetLimitPrice;
-                stopPrice = link.TargetStopPrice;
-                quantity = link.TargetQuantity;
-            }
-
-            if (cancelRequested)
-            {
-                TryCancelOrder(link, followerOrder);
-                return;
-            }
-
-            if (!IsActiveOrderState(followerOrder.OrderState))
-                return;
-
-            try
-            {
-                bool changed = false;
-                OrderType orderType = followerOrder.OrderType;
-
-                if ((orderType == OrderType.Limit || orderType == OrderType.StopLimit) &&
-                    limitPrice > 0 && followerOrder.LimitPrice != limitPrice)
-                {
-                    followerOrder.LimitPriceChanged = limitPrice;
-                    changed = true;
-                }
-
-                if ((orderType == OrderType.StopMarket || orderType == OrderType.StopLimit ||
-                    orderType == OrderType.MIT) &&
-                    stopPrice > 0 && followerOrder.StopPrice != stopPrice)
-                {
-                    followerOrder.StopPriceChanged = stopPrice;
-                    changed = true;
-                }
-
-                if (quantity > 0 && followerOrder.Quantity != quantity)
-                {
-                    followerOrder.QuantityChanged = quantity;
-                    changed = true;
-                }
-
-                if (changed)
-                {
-                    lock (link.Queue.SubmitGate)
-                        if (!_isDisposed)
-                            link.FollowerAccount.Change(new Order[] { followerOrder });
-                }
-            }
-            catch (Exception ex)
-            {
-                Trace.WriteLine("REPEATER9000 follower sync failed: " + ex);
-            }
-        }
-
-        private SubmitQueue EnsureSubmitWorker(string followerName)
-        {
-            SubmitQueue queue;
-            if (_submitQueues.TryGetValue(followerName, out queue))
-                return queue;
-
-            queue = new SubmitQueue();
-            _submitQueues[followerName] = queue;
-            try
-            {
-                Thread worker = new Thread(() => ProcessSubmitQueue(queue));
-                worker.IsBackground = true;
-                worker.Name = "REPEATER9000 " + followerName;
-                worker.Start();
-            }
-            catch
-            {
-                // Never keep a queue without its worker; the next rebuild retries the start.
-                _submitQueues.Remove(followerName);
-                throw;
-            }
-            return queue;
-        }
-
-        private void ProcessSubmitQueue(SubmitQueue queue)
-        {
-            try
-            {
-                CopyRequest request;
-                while ((request = queue.Take()) != null)
-                {
-                    try
-                    {
-                        // Help wake the rest of this request's batch before doing our own work.
-                        if (request.Batch != null)
-                            request.Batch.Help();
-                        if (!_isDisposed)
-                        {
-                            if (request.IsCreate)
-                                CopyExecutionToFollower(request);
-                            else
-                            {
-                                Interlocked.Exchange(ref request.Link.SyncQueued, 0);
-                                SyncFollowerOrder(request.Link);
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Trace.WriteLine("REPEATER9000 submit worker failed: " + ex);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Trace.WriteLine("REPEATER9000 submit worker terminated: " + ex);
-            }
-        }
-
-        private void StopSubmitWorkers()
-        {
-            foreach (SubmitQueue queue in _submitQueues.Values)
-            {
-                try
-                {
-                    queue.Stop();
-                }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine("REPEATER9000 submit worker stop failed: " + ex);
-                }
-            }
-        }
-
-        private static double TicksToMilliseconds(long ticks)
-        {
-            return ticks * 1000.0 / Stopwatch.Frequency;
-        }
-
-        private static DateTime ProbeUtc(PendingOrderInfo pendingOrder, long timestamp)
-        {
-            return pendingOrder.MasterReceivedUtc.AddSeconds(
-                (timestamp - pendingOrder.MasterReceivedTimestamp) / (double)Stopwatch.Frequency);
-        }
-
-        // Only the timestamp is taken on the event thread; formatting and file I/O
-        // run on the thread pool so the probe does not delay the next order event.
-        private void WriteLatencyProbeAsync(PendingOrderInfo pendingOrder, Order order,
-            OrderState orderState, long orderUpdateTimestamp)
-        {
-            long orderId = order.Id;
-            DateTime recordedUtc = DateTime.UtcNow;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try
-                {
-                    string row = BuildLatencyProbeRow(pendingOrder, orderId, orderState,
-                        orderUpdateTimestamp, recordedUtc);
-                    lock (LatencyProbeFileLock)
-                    {
-                        string directory = Path.GetDirectoryName(LatencyProbeFilePath);
-                        if (!string.IsNullOrEmpty(directory))
-                            Directory.CreateDirectory(directory);
-
-                        bool writeHeader = !File.Exists(LatencyProbeFilePath);
-                        using (StreamWriter writer = new StreamWriter(LatencyProbeFilePath, true))
-                        {
-                            if (writeHeader)
-                                writer.WriteLine(LatencyProbeHeader);
-                            writer.WriteLine(row);
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine("REPEATER9000 latency write failed: " + ex);
-                }
-            });
-        }
-
-        private void EnsureLatencyProbeFile()
-        {
-            lock (LatencyProbeFileLock)
-            {
-                string directory = Path.GetDirectoryName(LatencyProbeFilePath);
-                if (!string.IsNullOrEmpty(directory))
-                    Directory.CreateDirectory(directory);
-
-                if (File.Exists(LatencyProbeFilePath))
-                    return;
-
-                using (StreamWriter writer = new StreamWriter(LatencyProbeFilePath, false))
-                    writer.WriteLine(LatencyProbeHeader);
-            }
-        }
-
-        private static string BuildLatencyProbeRow(PendingOrderInfo pendingOrder, long orderId,
-            OrderState orderState, long orderUpdateTimestamp, DateTime recordedUtc)
-        {
-            double orderCreateDelayMs = TicksToMilliseconds(
-                pendingOrder.OrderCreatedTimestamp - pendingOrder.MasterReceivedTimestamp);
-            double submitDelayMs = TicksToMilliseconds(
-                pendingOrder.BeforeSubmitTimestamp - pendingOrder.MasterReceivedTimestamp);
-            double submitCallMs = TicksToMilliseconds(
-                pendingOrder.AfterSubmitTimestamp - pendingOrder.BeforeSubmitTimestamp);
-            double orderUpdateDelayMs = TicksToMilliseconds(
-                orderUpdateTimestamp - pendingOrder.AfterSubmitTimestamp);
-            string fillDelayMs = orderState == OrderState.Filled
-                ? orderUpdateDelayMs.ToString("F3", CultureInfo.InvariantCulture)
-                : string.Empty;
-
-            return string.Join(",",
-                recordedUtc.ToString("O", CultureInfo.InvariantCulture),
-                orderId.ToString(CultureInfo.InvariantCulture),
-                Csv(pendingOrder.FollowerName),
-                Csv(orderState.ToString()),
-                pendingOrder.MasterReceivedUtc.ToString("O", CultureInfo.InvariantCulture),
-                ProbeUtc(pendingOrder, pendingOrder.OrderCreatedTimestamp).ToString("O", CultureInfo.InvariantCulture),
-                ProbeUtc(pendingOrder, pendingOrder.BeforeSubmitTimestamp).ToString("O", CultureInfo.InvariantCulture),
-                ProbeUtc(pendingOrder, pendingOrder.AfterSubmitTimestamp).ToString("O", CultureInfo.InvariantCulture),
-                ProbeUtc(pendingOrder, orderUpdateTimestamp).ToString("O", CultureInfo.InvariantCulture),
-                pendingOrder.MasterReceivedTimestamp.ToString(CultureInfo.InvariantCulture),
-                pendingOrder.OrderCreatedTimestamp.ToString(CultureInfo.InvariantCulture),
-                pendingOrder.BeforeSubmitTimestamp.ToString(CultureInfo.InvariantCulture),
-                pendingOrder.AfterSubmitTimestamp.ToString(CultureInfo.InvariantCulture),
-                orderUpdateTimestamp.ToString(CultureInfo.InvariantCulture),
-                orderCreateDelayMs.ToString("F3", CultureInfo.InvariantCulture),
-                submitDelayMs.ToString("F3", CultureInfo.InvariantCulture),
-                submitCallMs.ToString("F3", CultureInfo.InvariantCulture),
-                orderUpdateDelayMs.ToString("F3", CultureInfo.InvariantCulture),
-                fillDelayMs);
-        }
-
-        private static string Csv(string value)
-        {
-            if (string.IsNullOrEmpty(value))
-                return string.Empty;
-
-            if (value.IndexOfAny(new char[] { ',', '"', '\r', '\n' }) < 0)
-                return value;
-
-            return "\"" + value.Replace("\"", "\"\"") + "\"";
-        }
-
-        #endregion
-
-        #region Follower/Group Logic Helpers
-
-        private string GetFollowerLeader(FollowerAccountData follower)
-        {
-            FollowerGroupData group = GetFollowerGroup(follower);
-            if (group != null && !string.IsNullOrEmpty(group.LeaderAccountName))
-                return group.LeaderAccountName;
-
-            return null;
-        }
-
-        private FollowerGroupData GetFollowerGroup(FollowerAccountData follower)
-        {
-            if (!follower.HasGroup) return null;
-
-            foreach (FollowerGroupData g in _groups)
-            {
-                if (g.GroupName == follower.GroupName)
-                    return g;
-            }
-            return null;
-        }
-
-        private void RebuildFollowerMap()
-        {
-            Dictionary<string, List<FollowerCopyRoute>> routeLists =
-                new Dictionary<string, List<FollowerCopyRoute>>(StringComparer.Ordinal);
-            Dictionary<string, FollowerAccountData> followersByName =
-                new Dictionary<string, FollowerAccountData>(StringComparer.Ordinal);
-
-            foreach (FollowerAccountData follower in _followers)
-            {
-                if (!string.IsNullOrEmpty(follower.AccountName))
-                    followersByName[follower.AccountName] = follower;
-
-                string leader = GetFollowerLeader(follower);
-                if (string.IsNullOrEmpty(leader)) continue;
-
-                Account followerAccount;
-                if (!_accountCache.TryGetValue(follower.AccountName, out followerAccount))
-                    continue;
-
-                // Workers start with their route, not on the first copy, so the
-                // first trade of the session never waits for thread startup.
-                FollowerCopyRoute route = new FollowerCopyRoute(follower, followerAccount,
-                    EnsureSubmitWorker(follower.AccountName));
-
-                List<FollowerCopyRoute> routesForLeader;
-                if (!routeLists.TryGetValue(leader, out routesForLeader))
-                {
-                    routesForLeader = new List<FollowerCopyRoute>();
-                    routeLists[leader] = routesForLeader;
-                }
-
-                routesForLeader.Add(route);
-            }
-
-            Dictionary<string, FollowerCopyRoute[]> routesByLeader =
-                new Dictionary<string, FollowerCopyRoute[]>(StringComparer.Ordinal);
-            foreach (KeyValuePair<string, List<FollowerCopyRoute>> pair in routeLists)
-                routesByLeader[pair.Key] = pair.Value.ToArray();
-
-            _followersByName = followersByName;
-            _leaderRoutesByName = routesByLeader;
-            RefreshAccountEventSubscriptions();
         }
 
         #endregion
@@ -2206,7 +600,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private bool CanChangeRoutes()
         {
-            if (_linksByMasterFollower.IsEmpty)
+            if (!_copier.HasActiveCopies)
                 return true;
 
             MessageBox.Show("Wait for copied orders to reach a terminal state before changing follower routes.",
@@ -2347,42 +741,21 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             if (MessageBox.Show("Flatten open positions on every configured follower account and disable copying?", "Flatten ALL", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
                 return;
-            _isCopyingEnabled = false;
+            _copier.CopyingEnabled = false;
             UpdateAllStatuses();
             SaveSettings();
-            int flattened = 0;
-            foreach (FollowerAccountData follower in _followers)
-            {
-                Account account;
-                if (!_accountCache.TryGetValue(follower.AccountName, out account)) continue;
-                try
-                {
-                    List<Instrument> instruments = new List<Instrument>();
-                    lock (account.Positions)
-                        foreach (Position position in account.Positions)
-                            if (position.MarketPosition != MarketPosition.Flat) instruments.Add(position.Instrument);
-                    if (instruments.Count > 0)
-                    {
-                        account.Flatten(instruments);
-                        flattened++;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine("REPEATER9000 flatten failed: " + ex);
-                }
-            }
+            int flattened = _copier.Flatten(_followers);
             UpdateStatus("Copying disabled; flatten requested for " + flattened + " follower account(s)");
         }
 
         private void UpdateAllStatuses()
         {
             foreach (FollowerAccountData follower in _followers)
-                follower.Status = _isCopyingEnabled ? "Copying Enabled" : "Copying Disabled";
+                follower.Status = _copier.CopyingEnabled ? "Copying Enabled" : "Copying Disabled";
             if (_enableCopyingButton != null)
             {
-                _enableCopyingButton.Content = _isCopyingEnabled ? "COPYING ENABLED" : "COPYING DISABLED";
-                _enableCopyingButton.Background = _isCopyingEnabled
+                _enableCopyingButton.Content = _copier.CopyingEnabled ? "COPYING ENABLED" : "COPYING DISABLED";
+                _enableCopyingButton.Background = _copier.CopyingEnabled
                     ? new SolidColorBrush(Color.FromRgb(34, 211, 238))
                     : new SolidColorBrush(Color.FromRgb(145, 48, 48));
             }
@@ -2405,26 +778,14 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 Repeater9000Settings settings = new Repeater9000Settings
                 {
-                    LatencyProbeEnabled = _isLatencyProbeEnabled,
+                    LatencyProbeEnabled = _copier.LatencyProbeEnabled,
                     Followers = new List<FollowerAccountData>(_followers),
                     Groups = new List<FollowerGroupData>(_groups)
                 };
+                settings.Save();
 
-                string directory = Path.GetDirectoryName(SettingsFilePath);
-                if (!string.IsNullOrEmpty(directory))
-                    Directory.CreateDirectory(directory);
-                string temporaryPath = SettingsFilePath + ".tmp";
-                XmlSerializer serializer = new XmlSerializer(typeof(Repeater9000Settings));
-                using (StreamWriter writer = new StreamWriter(temporaryPath))
-                {
-                    serializer.Serialize(writer, settings);
-                }
-                if (File.Exists(SettingsFilePath))
-                    File.Replace(temporaryPath, SettingsFilePath, null);
-                else
-                    File.Move(temporaryPath, SettingsFilePath);
-
-                if (!_isDisposed) RebuildFollowerMap();
+                // Routes change only once the settings that hold them are saved.
+                _copier.Configure(_followers, _groups);
             }
             catch (Exception ex)
             {
@@ -2437,38 +798,33 @@ namespace NinjaTrader.NinjaScript.AddOns
             _isLoadingSettings = true;
             try
             {
-                if (!File.Exists(SettingsFilePath)) return;
+                Repeater9000Settings settings;
+                if (!Repeater9000Settings.TryLoad(out settings)) return;
 
-                XmlSerializer serializer = new XmlSerializer(typeof(Repeater9000Settings));
-                using (StreamReader reader = new StreamReader(SettingsFilePath))
+                // The Checked handler turns the probe on. Copying is not a setting:
+                // the copier starts disabled, so a saved layout never resumes live
+                // copying on startup.
+                _latencyProbeCheckBox.IsChecked = settings.LatencyProbeEnabled;
+
+                _followers.Clear();
+                if (settings.Followers != null)
                 {
-                    Repeater9000Settings settings = (Repeater9000Settings)serializer.Deserialize(reader);
-
-                    // A saved layout must never resume live copying on startup.
-                    _isCopyingEnabled = false;
-                    _isLatencyProbeEnabled = settings.LatencyProbeEnabled;
-                    _latencyProbeCheckBox.IsChecked = _isLatencyProbeEnabled;
-
-                    _followers.Clear();
-                    if (settings.Followers != null)
+                    foreach (FollowerAccountData follower in settings.Followers)
                     {
-                        foreach (FollowerAccountData follower in settings.Followers)
-                        {
-                            _followers.Add(follower);
-                        }
-                    }
-
-                    _groups.Clear();
-                    if (settings.Groups != null)
-                    {
-                        foreach (FollowerGroupData group in settings.Groups)
-                        {
-                            _groups.Add(group);
-                        }
+                        _followers.Add(follower);
                     }
                 }
 
-                RebuildFollowerMap();
+                _groups.Clear();
+                if (settings.Groups != null)
+                {
+                    foreach (FollowerGroupData group in settings.Groups)
+                    {
+                        _groups.Add(group);
+                    }
+                }
+
+                _copier.Configure(_followers, _groups);
                 UpdateAllStatuses();
                 UpdateStatus("Settings loaded");
             }
@@ -2488,7 +844,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         internal void Shutdown()
         {
-            if (_isDisposed) return;
+            if (_isShuttingDown) return;
             _isShuttingDown = true;
             Close();
         }
@@ -2506,183 +862,2132 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         protected override void OnClosed(EventArgs e)
         {
-            // Same cutoff as one global gate: wait until no follower account call is in
-            // flight, then stop new ones (each re-checks _isDisposed under its gate).
-            DisposeUnderGates(new List<SubmitQueue>(_submitQueues.Values), 0);
-
-            UnsubscribeFromAccountEvents();
-            StopSubmitWorkers();
+            _copier.Close();
             SaveSettings();
 
             base.OnClosed(e);
         }
 
-        private void DisposeUnderGates(List<SubmitQueue> queues, int index)
+        #endregion
+
+        #region Dialog Windows
+
+        private sealed class AccountSelectionDialog : Window
         {
-            if (index == queues.Count)
+            public string SelectedAccount { get; private set; }
+            private ComboBox _accountComboBox;
+
+            public AccountSelectionDialog(List<string> accounts, string title, string prompt = "Select Account:")
             {
-                _isDisposed = true;
-                return;
+                Title = title;
+                Width = 320;
+                Height = 160;
+                WindowStartupLocation = WindowStartupLocation.CenterOwner;
+                Background = new SolidColorBrush(Color.FromRgb(40, 40, 40));
+                ResizeMode = ResizeMode.NoResize;
+
+                StackPanel stack = new StackPanel { Margin = new Thickness(20) };
+
+                TextBlock label = new TextBlock
+                {
+                    Text = prompt,
+                    Foreground = Brushes.White,
+                    Margin = new Thickness(0, 0, 0, 10)
+                };
+                stack.Children.Add(label);
+
+                _accountComboBox = new ComboBox
+                {
+                    ItemsSource = accounts,
+                    SelectedIndex = accounts.Count > 0 ? 0 : -1,
+                    Margin = new Thickness(0, 0, 0, 20),
+                    Height = 26
+                };
+                stack.Children.Add(_accountComboBox);
+
+                StackPanel buttonPanel = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    HorizontalAlignment = HorizontalAlignment.Right
+                };
+
+                Button okButton = new Button
+                {
+                    Content = "OK",
+                    Width = 75,
+                    Height = 26,
+                    Margin = new Thickness(0, 0, 10, 0)
+                };
+                okButton.Click += (s, e) =>
+                {
+                    SelectedAccount = _accountComboBox.SelectedItem as string;
+                    DialogResult = true;
+                };
+                buttonPanel.Children.Add(okButton);
+
+                Button cancelButton = new Button
+                {
+                    Content = "Cancel",
+                    Width = 75,
+                    Height = 26
+                };
+                cancelButton.Click += (s, e) => DialogResult = false;
+                buttonPanel.Children.Add(cancelButton);
+
+                stack.Children.Add(buttonPanel);
+                Content = stack;
             }
-            lock (queues[index].SubmitGate)
-                DisposeUnderGates(queues, index + 1);
+        }
+
+        private sealed class MultiAccountSelectionDialog : Window
+        {
+            public List<string> SelectedAccounts { get; private set; }
+            private ListBox _accounts;
+
+            public MultiAccountSelectionDialog(List<string> accounts, string title)
+            {
+                Title = title;
+                Width = 360;
+                Height = 420;
+                WindowStartupLocation = WindowStartupLocation.CenterOwner;
+                Background = new SolidColorBrush(Color.FromRgb(40, 40, 40));
+
+                Grid page = new Grid { Margin = new Thickness(20) };
+                page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                page.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+                page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                page.Children.Add(new TextBlock { Text = "Select one or more accounts:", Foreground = Brushes.White, Margin = new Thickness(0, 0, 0, 8) });
+                _accounts = new ListBox { ItemsSource = accounts, SelectionMode = SelectionMode.Extended };
+                Grid.SetRow(_accounts, 1);
+                page.Children.Add(_accounts);
+                StackPanel buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
+                Button add = new Button { Content = "Add Selected", Width = 105, Margin = new Thickness(0, 0, 8, 0) };
+                add.Click += (s, e) =>
+                {
+                    SelectedAccounts = new List<string>();
+                    foreach (object item in _accounts.SelectedItems) SelectedAccounts.Add(item.ToString());
+                    if (SelectedAccounts.Count == 0) return;
+                    DialogResult = true;
+                };
+                buttons.Children.Add(add);
+                Button cancel = new Button { Content = "Cancel", Width = 75 };
+                cancel.Click += (s, e) => DialogResult = false;
+                buttons.Children.Add(cancel);
+                Grid.SetRow(buttons, 2);
+                page.Children.Add(buttons);
+                Content = page;
+            }
+        }
+
+        private sealed class GroupEditorDialog : Window
+        {
+            public string GroupName { get; private set; }
+            public string LeaderAccountName { get; private set; }
+            private TextBox _name;
+            private ComboBox _leader;
+
+            public GroupEditorDialog(List<string> leaders, string title, string groupName, string leaderName)
+            {
+                Title = title;
+                Width = 360;
+                Height = 220;
+                WindowStartupLocation = WindowStartupLocation.CenterOwner;
+                Background = new SolidColorBrush(Color.FromRgb(40, 40, 40));
+                ResizeMode = ResizeMode.NoResize;
+                StackPanel page = new StackPanel { Margin = new Thickness(20) };
+                page.Children.Add(new TextBlock { Text = "Group name", Foreground = Brushes.White });
+                _name = new TextBox { Text = groupName ?? string.Empty, Height = 25, Margin = new Thickness(0, 4, 0, 12) };
+                page.Children.Add(_name);
+                page.Children.Add(new TextBlock { Text = "Leader account", Foreground = Brushes.White });
+                _leader = new ComboBox { ItemsSource = leaders, SelectedItem = leaderName, Height = 26, Margin = new Thickness(0, 4, 0, 18) };
+                if (_leader.SelectedIndex < 0 && leaders.Count > 0) _leader.SelectedIndex = 0;
+                page.Children.Add(_leader);
+                StackPanel buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+                Button save = new Button { Content = "Save", Width = 75, Margin = new Thickness(0, 0, 8, 0) };
+                save.Click += (s, e) =>
+                {
+                    GroupName = _name.Text.Trim();
+                    LeaderAccountName = _leader.SelectedItem as string;
+                    if (string.IsNullOrWhiteSpace(GroupName) || string.IsNullOrWhiteSpace(LeaderAccountName))
+                    {
+                        MessageBox.Show("A group name and leader account are required.", Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+                    DialogResult = true;
+                };
+                buttons.Children.Add(save);
+                Button cancel = new Button { Content = "Cancel", Width = 75 };
+                cancel.Click += (s, e) => DialogResult = false;
+                buttons.Children.Add(cancel);
+                page.Children.Add(buttons);
+                Content = page;
+            }
         }
 
         #endregion
     }
 
-    #region Dialog Windows
+    #endregion
 
-    public class AccountSelectionDialog : Window
+    #region Copier
+
+    // The copy engine: mirrors every leader order to the followers routed to that
+    // leader and keeps each follower order converged with its master. No WPF:
+    // tools/bench compiles this region as it is.
+    public sealed class Repeater9000Copier
     {
-        public string SelectedAccount { get; private set; }
-        private ComboBox _accountComboBox;
+        #region Fields
 
-        public AccountSelectionDialog(List<string> accounts, string title, string prompt = "Select Account:")
+        private readonly Action<string> _reportStatus; // status line sink, any thread
+        private readonly Dictionary<string, Account> _accountCache =
+            new Dictionary<string, Account>(StringComparer.Ordinal);
+
+        // _copiedLeaderOrders only deduplicates the initial copy of a master order.
+        // It never suppresses later change/cancel/fill mirroring - that flows
+        // through the link maps in _links.
+        private readonly ConcurrentDictionary<long, byte> _copiedLeaderOrders =
+            new ConcurrentDictionary<long, byte>();
+        private readonly ConcurrentDictionary<string, int> _activeEntryLinks =
+            new ConcurrentDictionary<string, int>(StringComparer.Ordinal);  // followerName|instrument -> live copied entry count
+        private readonly ConcurrentDictionary<string, long> _recentEntryFills =
+            new ConcurrentDictionary<string, long>(StringComparer.Ordinal); // followerName|instrument -> last entry fill ticks
+
+        private volatile Dictionary<string, FollowerCopyRoute[]> _leaderRoutesByName =
+            new Dictionary<string, FollowerCopyRoute[]>(StringComparer.Ordinal);
+
+        private readonly OrderLinks _links = new OrderLinks();
+        private readonly SubmitWorkers _workers;
+        private readonly LatencyProbe _probe = new LatencyProbe();
+        private bool _isCopyingEnabled;
+
+        #endregion
+
+        #region Interface
+
+        public Repeater9000Copier(Action<string> reportStatus)
         {
-            Title = title;
-            Width = 320;
-            Height = 160;
-            WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            Background = new SolidColorBrush(Color.FromRgb(40, 40, 40));
-            ResizeMode = ResizeMode.NoResize;
+            _reportStatus = reportStatus;
+            _workers = new SubmitWorkers(RunRequest);
 
-            StackPanel stack = new StackPanel { Margin = new Thickness(20) };
-
-            TextBlock label = new TextBlock
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                Text = prompt,
-                Foreground = Brushes.White,
-                Margin = new Thickness(0, 0, 0, 10)
-            };
-            stack.Children.Add(label);
-
-            _accountComboBox = new ComboBox
-            {
-                ItemsSource = accounts,
-                SelectedIndex = accounts.Count > 0 ? 0 : -1,
-                Margin = new Thickness(0, 0, 0, 20),
-                Height = 26
-            };
-            stack.Children.Add(_accountComboBox);
-
-            StackPanel buttonPanel = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Right
-            };
-
-            Button okButton = new Button
-            {
-                Content = "OK",
-                Width = 75,
-                Height = 26,
-                Margin = new Thickness(0, 0, 10, 0)
-            };
-            okButton.Click += (s, e) =>
-            {
-                SelectedAccount = _accountComboBox.SelectedItem as string;
-                DialogResult = true;
-            };
-            buttonPanel.Children.Add(okButton);
-
-            Button cancelButton = new Button
-            {
-                Content = "Cancel",
-                Width = 75,
-                Height = 26
-            };
-            cancelButton.Click += (s, e) => DialogResult = false;
-            buttonPanel.Children.Add(cancelButton);
-
-            stack.Children.Add(buttonPanel);
-            Content = stack;
-        }
-    }
-
-    public class MultiAccountSelectionDialog : Window
-    {
-        public List<string> SelectedAccounts { get; private set; }
-        private ListBox _accounts;
-
-        public MultiAccountSelectionDialog(List<string> accounts, string title)
-        {
-            Title = title;
-            Width = 360;
-            Height = 420;
-            WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            Background = new SolidColorBrush(Color.FromRgb(40, 40, 40));
-
-            Grid page = new Grid { Margin = new Thickness(20) };
-            page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            page.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            page.Children.Add(new TextBlock { Text = "Select one or more accounts:", Foreground = Brushes.White, Margin = new Thickness(0, 0, 0, 8) });
-            _accounts = new ListBox { ItemsSource = accounts, SelectionMode = SelectionMode.Extended };
-            Grid.SetRow(_accounts, 1);
-            page.Children.Add(_accounts);
-            StackPanel buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
-            Button add = new Button { Content = "Add Selected", Width = 105, Margin = new Thickness(0, 0, 8, 0) };
-            add.Click += (s, e) =>
-            {
-                SelectedAccounts = new List<string>();
-                foreach (object item in _accounts.SelectedItems) SelectedAccounts.Add(item.ToString());
-                if (SelectedAccounts.Count == 0) return;
-                DialogResult = true;
-            };
-            buttons.Children.Add(add);
-            Button cancel = new Button { Content = "Cancel", Width = 75 };
-            cancel.Click += (s, e) => DialogResult = false;
-            buttons.Children.Add(cancel);
-            Grid.SetRow(buttons, 2);
-            page.Children.Add(buttons);
-            Content = page;
-        }
-    }
-
-    public class GroupEditorDialog : Window
-    {
-        public string GroupName { get; private set; }
-        public string LeaderAccountName { get; private set; }
-        private TextBox _name;
-        private ComboBox _leader;
-
-        public GroupEditorDialog(List<string> leaders, string title, string groupName, string leaderName)
-        {
-            Title = title;
-            Width = 360;
-            Height = 220;
-            WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            Background = new SolidColorBrush(Color.FromRgb(40, 40, 40));
-            ResizeMode = ResizeMode.NoResize;
-            StackPanel page = new StackPanel { Margin = new Thickness(20) };
-            page.Children.Add(new TextBlock { Text = "Group name", Foreground = Brushes.White });
-            _name = new TextBox { Text = groupName ?? string.Empty, Height = 25, Margin = new Thickness(0, 4, 0, 12) };
-            page.Children.Add(_name);
-            page.Children.Add(new TextBlock { Text = "Leader account", Foreground = Brushes.White });
-            _leader = new ComboBox { ItemsSource = leaders, SelectedItem = leaderName, Height = 26, Margin = new Thickness(0, 4, 0, 18) };
-            if (_leader.SelectedIndex < 0 && leaders.Count > 0) _leader.SelectedIndex = 0;
-            page.Children.Add(_leader);
-            StackPanel buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-            Button save = new Button { Content = "Save", Width = 75, Margin = new Thickness(0, 0, 8, 0) };
-            save.Click += (s, e) =>
-            {
-                GroupName = _name.Text.Trim();
-                LeaderAccountName = _leader.SelectedItem as string;
-                if (string.IsNullOrWhiteSpace(GroupName) || string.IsNullOrWhiteSpace(LeaderAccountName))
+                // Best effort: anything not prepared just JITs on its first call.
+                try
                 {
-                    MessageBox.Show("A group name and leader account are required.", Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                    PrepareEventPath();
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine("REPEATER9000 warm-up failed: " + ex);
+                }
+            });
+        }
+
+        // Starts false and is never saved, so copying never resumes on startup.
+        public bool CopyingEnabled
+        {
+            get { return _isCopyingEnabled; }
+            set { _isCopyingEnabled = value; }
+        }
+
+        // Turning the probe on creates its CSV file and throws if it cannot.
+        public bool LatencyProbeEnabled
+        {
+            get { return _probe.Enabled; }
+            set { _probe.Enabled = value; }
+        }
+
+        // True while any copied order is still mapped to its master.
+        public bool HasActiveCopies
+        {
+            get { return !_links.IsEmpty; }
+        }
+
+        // The connected accounts, live, in cache order. Configuring thread only.
+        public IEnumerable<string> AccountNames
+        {
+            get { return _accountCache.Keys; }
+        }
+
+        // No follower worker holds or awaits a request. tools/bench waits on it between events.
+        internal bool IsIdle
+        {
+            get { return _workers.IsIdle; }
+        }
+
+        public void RefreshAccounts()
+        {
+            UnsubscribeFromAccountEvents();
+            _accountCache.Clear();
+            lock (Account.All)
+            {
+                foreach (Account account in Account.All)
+                {
+                    if (account.Connection != null && account.Connection.Status == ConnectionStatus.Connected)
+                    {
+                        _accountCache[account.Name] = account;
+                    }
+                }
+            }
+        }
+
+        // Rebuilds the leader -> follower routes and the account event subscriptions.
+        public void Configure(IEnumerable<FollowerAccountData> followers, IEnumerable<FollowerGroupData> groups)
+        {
+            if (_workers.IsClosed)
+                return;
+
+            Dictionary<string, List<FollowerCopyRoute>> routeLists =
+                new Dictionary<string, List<FollowerCopyRoute>>(StringComparer.Ordinal);
+            HashSet<string> followerNames = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (FollowerAccountData follower in followers)
+            {
+                if (!string.IsNullOrEmpty(follower.AccountName))
+                    followerNames.Add(follower.AccountName);
+
+                string leader = LeaderOf(follower, groups);
+                if (string.IsNullOrEmpty(leader)) continue;
+
+                Account followerAccount;
+                if (!_accountCache.TryGetValue(follower.AccountName, out followerAccount))
+                    continue;
+
+                // Workers start with their route, not on the first copy, so the
+                // first trade of the session never waits for thread startup.
+                FollowerCopyRoute route = new FollowerCopyRoute(follower.AccountName, followerAccount,
+                    _workers.For(follower.AccountName));
+
+                List<FollowerCopyRoute> routesForLeader;
+                if (!routeLists.TryGetValue(leader, out routesForLeader))
+                {
+                    routesForLeader = new List<FollowerCopyRoute>();
+                    routeLists[leader] = routesForLeader;
+                }
+
+                routesForLeader.Add(route);
+            }
+
+            Dictionary<string, FollowerCopyRoute[]> routesByLeader =
+                new Dictionary<string, FollowerCopyRoute[]>(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, List<FollowerCopyRoute>> pair in routeLists)
+                routesByLeader[pair.Key] = pair.Value.ToArray();
+
+            _leaderRoutesByName = routesByLeader;
+            RefreshAccountEventSubscriptions(followerNames);
+        }
+
+        // Flattens every follower account that holds a position; returns how many.
+        public int Flatten(IEnumerable<FollowerAccountData> followers)
+        {
+            int flattened = 0;
+            foreach (FollowerAccountData follower in followers)
+            {
+                Account account;
+                if (!_accountCache.TryGetValue(follower.AccountName, out account)) continue;
+                try
+                {
+                    List<Instrument> instruments = new List<Instrument>();
+                    lock (account.Positions)
+                        foreach (Position position in account.Positions)
+                            if (position.MarketPosition != MarketPosition.Flat) instruments.Add(position.Instrument);
+                    if (instruments.Count > 0)
+                    {
+                        account.Flatten(instruments);
+                        flattened++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine("REPEATER9000 flatten failed: " + ex);
+                }
+            }
+            return flattened;
+        }
+
+        // Fences off every follower account call, stops the workers and drops the
+        // event subscriptions. Configure does nothing afterwards.
+        public void Close()
+        {
+            _workers.Close();
+            UnsubscribeFromAccountEvents();
+        }
+
+        #endregion
+
+        #region Account Events and Routes
+
+        // The leader of the first group named like the follower's group.
+        private static string LeaderOf(FollowerAccountData follower, IEnumerable<FollowerGroupData> groups)
+        {
+            if (!follower.HasGroup) return null;
+
+            foreach (FollowerGroupData group in groups)
+            {
+                if (group.GroupName == follower.GroupName)
+                    return string.IsNullOrEmpty(group.LeaderAccountName) ? null : group.LeaderAccountName;
+            }
+            return null;
+        }
+
+        private void RefreshAccountEventSubscriptions(HashSet<string> followerNames)
+        {
+            UnsubscribeFromAccountEvents();
+
+            foreach (KeyValuePair<string, Account> pair in _accountCache)
+            {
+                if (_leaderRoutesByName.ContainsKey(pair.Key) || followerNames.Contains(pair.Key))
+                    pair.Value.OrderUpdate += OnOrderUpdate;
+            }
+        }
+
+        private void UnsubscribeFromAccountEvents()
+        {
+            foreach (Account account in _accountCache.Values)
+            {
+                try
+                {
+                    account.OrderUpdate -= OnOrderUpdate;
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine("REPEATER9000 unsubscribe failed: " + ex);
+                }
+            }
+        }
+
+        #endregion
+
+        #region Event Handlers - Order Updates
+
+        private void CopyLeaderOrderToFollowers(Account account, Order order,
+            long masterReceivedTicks, DateTime masterReceivedUtc)
+        {
+            if (!_isCopyingEnabled || _workers.IsClosed) return;
+            if (!_copiedLeaderOrders.TryAdd(order.Id, 0)) return;
+
+            FollowerCopyRoute[] routes;
+            if (!_leaderRoutesByName.TryGetValue(account.Name, out routes) || routes.Length == 0)
+                return;
+
+            Instrument instrument = order.Instrument;
+            bool isExit = IsExitOrder(account, order);
+            string masterOco = order.Oco ?? string.Empty;
+            double limitPrice = order.LimitPrice;
+            double stopPrice = order.StopPrice;
+            int leaderQuantity = order.Quantity;
+
+            // Pass 1: build and register every link before any submit can run,
+            // so master change/cancel events always find the mapping. The hand-off
+            // storage is reserved first: nothing follower-sized may be allocated
+            // between registering a link and posting its create.
+            List<OrderLink> links = new List<OrderLink>(routes.Length);
+            OrderLink[] toPost = new OrderLink[routes.Length];
+            int count = 0;
+            WorkBatch batch = new WorkBatch(routes.Length);
+            for (int i = 0; i < routes.Length; i++)
+            {
+                try
+                {
+                    FollowerCopyRoute route = routes[i];
+                    string followerName = route.FollowerName;
+                    string scopeKey = route.ScopeKey(instrument);
+
+                    // Exits are copied whenever the follower has copied exposure to protect.
+                    bool copyable = !isExit || CanCopyExitToFollower(route, instrument, scopeKey);
+                    if (!copyable)
+                        continue;
+
+                    int quantity = leaderQuantity;
+                    if (quantity <= 0)
+                        continue;
+
+                    // Sibling stop/target copies share one follower OCO id, so the
+                    // venue's own OCO handling protects the bracket even if the copier lags.
+                    string followerOco = _links.FollowerOco(masterOco, followerName);
+
+                    OrderLink link = new OrderLink(account, order.Id, masterOco, route, scopeKey,
+                        instrument, order.OrderAction, order.OrderType, order.TimeInForce,
+                        followerOco, isExit, quantity, limitPrice, stopPrice);
+
+                    // At most one link per master order per follower account.
+                    if (!_links.TryAdd(link))
+                        continue;
+                    links.Add(link);
+                    toPost[count++] = link;
+                    _links.JoinOcoGroup(link);
+
+                    if (!isExit)
+                        AddActiveEntryLink(scopeKey);
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine("REPEATER9000 route copy failed: " + ex);
+                }
+            }
+
+            if (count == 0)
+                return;
+
+            _links.AddMaster(order.Id, links);
+
+            // Pass 2: hand off to the per-follower submit workers. Iterate the private
+            // array: once published, `links` shrinks as follower orders finish.
+            try
+            {
+                for (int i = 0; i < count; i++)
+                    batch.Add(toPost[i].Queue, new CopyRequest(toPost[i], masterReceivedTicks, masterReceivedUtc));
+            }
+            finally
+            {
+                batch.Wake(); // whatever was queued gets its wake, even if a later Add failed
+            }
+        }
+
+        private void OnOrderUpdate(object sender, OrderEventArgs e)
+        {
+            long nowTicks = Stopwatch.GetTimestamp();
+
+            if (_workers.IsClosed) return;
+
+            Order order = e.Order;
+            if (order == null) return;
+
+            Account account = sender as Account;
+            if (account == null) return;
+
+            // Safety-critical mirroring runs first. Latency probe/UI work runs
+            // strictly afterwards so it can never delay an order action.
+            if (_leaderRoutesByName.ContainsKey(account.Name))
+                HandleMasterOrderUpdate(account, order, e, nowTicks);
+            else
+                HandleFollowerOrderUpdate(order, e);
+
+            _probe.OnOrderUpdate(order, e.OrderState, nowTicks);
+        }
+
+        private void HandleMasterOrderUpdate(Account account, Order order, OrderEventArgs e,
+            long masterReceivedTicks)
+        {
+            OrderState orderState = e.OrderState;
+            long masterOrderId = order.Id;
+
+            List<OrderLink> links;
+            if (!_links.TryGetMaster(masterOrderId, out links))
+            {
+                if (IsCopyableLeaderSubmission(orderState))
+                {
+                    if (_isCopyingEnabled && IsCopyableMasterOrder(order))
+                        CopyLeaderOrderToFollowers(account, order, masterReceivedTicks, DateTime.UtcNow);
                     return;
                 }
-                DialogResult = true;
-            };
-            buttons.Children.Add(save);
-            Button cancel = new Button { Content = "Cancel", Width = 75 };
-            cancel.Click += (s, e) => DialogResult = false;
-            buttons.Children.Add(cancel);
-            page.Children.Add(buttons);
-            Content = page;
+
+                if (orderState == OrderState.Cancelled || orderState == OrderState.Rejected ||
+                    orderState == OrderState.Filled)
+                {
+                    byte claimed;
+                    _copiedLeaderOrders.TryRemove(masterOrderId, out claimed);
+
+                    if (orderState == OrderState.Filled)
+                        _links.NoteMasterOcoFill(order.Oco);
+
+                    // Fail closed: a master exit ended but no mapping exists for it
+                    // (e.g. the copier was restarted mid-trade). Cancel matching
+                    // unmanaged copied exits instead of guessing a remap.
+                    if (orderState != OrderState.Rejected && IsExitOrder(account, order))
+                        ReconcileUnmappedMasterExit(account, order);
+                }
+                return;
+            }
+
+            switch (orderState)
+            {
+                case OrderState.Accepted:
+                case OrderState.Working:
+                case OrderState.TriggerPending:
+                    MirrorMasterOrderChange(order, links);
+                    break;
+
+                case OrderState.Filled:
+                    HandleMasterOrderFilled(order, links);
+                    break;
+
+                case OrderState.Cancelled:
+                    HandleMasterOrderCancelled(order, links);
+                    break;
+
+                case OrderState.Rejected:
+                    CancelFollowerLinks(links);
+                    CancelFollowerOcoGroups(links);
+                    CleanupMasterOrder(masterOrderId);
+                    break;
+            }
         }
+
+        // The master ATM moved a stop/target or changed quantity: converge the
+        // mapped follower orders via Account.Change. Never recreate the order.
+        private void MirrorMasterOrderChange(Order masterOrder, List<OrderLink> links)
+        {
+            double limitPrice = masterOrder.LimitPrice;
+            double stopPrice = masterOrder.StopPrice;
+            int masterQuantity = masterOrder.Quantity;
+
+            OrderLink[] snapshot = OrderLinks.Snapshot(links);
+            // Allocated before any target is written: once a target changes, nothing
+            // may fail before its sync is claimed and queued, or an identical later
+            // update would see no change and the follower would never converge.
+            WorkBatch batch = new WorkBatch(snapshot.Length);
+            try
+            {
+                for (int i = 0; i < snapshot.Length; i++)
+                {
+                    OrderLink link = snapshot[i];
+                    int quantity = masterQuantity;
+                    bool dirty = false;
+                    lock (link)
+                    {
+                        if (link.IsTerminal || link.CancelRequested)
+                            continue;
+                        if (link.TargetLimitPrice != limitPrice)
+                        {
+                            link.TargetLimitPrice = limitPrice;
+                            dirty = true;
+                        }
+                        if (link.TargetStopPrice != stopPrice)
+                        {
+                            link.TargetStopPrice = stopPrice;
+                            dirty = true;
+                        }
+                        if (quantity > 0 && link.TargetQuantity != quantity)
+                        {
+                            link.TargetQuantity = quantity;
+                            dirty = true;
+                        }
+                    }
+                    if (dirty && ClaimSync(link))
+                        batch.Add(link.Queue, link.SyncRequest);
+                }
+            }
+            finally
+            {
+                batch.Wake();
+            }
+        }
+
+        private void HandleMasterOrderFilled(Order masterOrder, List<OrderLink> links)
+        {
+            _links.NoteMasterOcoFill(masterOrder.Oco);
+
+            // Follower copies of a filled master order stay working on purpose:
+            // the follower bracket resolves through its own fills and OCO. A
+            // follower stop is never cancelled just because the master filled.
+            OrderLink[] snapshot = OrderLinks.Snapshot(links);
+            for (int i = 0; i < snapshot.Length; i++)
+                snapshot[i].MasterTerminal = true;
+
+            CleanupMasterOrder(masterOrder.Id);
+        }
+
+        private void HandleMasterOrderCancelled(Order masterOrder, List<OrderLink> links)
+        {
+            bool ocoSiblingFilled = _links.MasterOcoFilled(masterOrder.Oco);
+
+            if (!ocoSiblingFilled)
+            {
+                // Genuine cancel (trader or ATM removed the order): mirror it.
+                CancelFollowerLinks(links);
+            }
+            else
+            {
+                // The master ATM cancelled this order because its OCO sibling
+                // filled. The follower bracket keeps protecting the follower
+                // position and resolves via its own OCO; only enforce the cancel
+                // where the follower's own sibling already filled.
+                OrderLink[] snapshot = OrderLinks.Snapshot(links);
+                for (int i = 0; i < snapshot.Length; i++)
+                {
+                    OrderLink link = snapshot[i];
+                    link.MasterTerminal = true;
+                    if (_links.HasFilledSibling(link))
+                        RequestLinkCancel(link);
+                }
+            }
+            CleanupMasterOrder(masterOrder.Id);
+        }
+
+        private void CancelFollowerLinks(List<OrderLink> links)
+        {
+            OrderLink[] snapshot = OrderLinks.Snapshot(links);
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                snapshot[i].MasterTerminal = true;
+                RequestLinkCancel(snapshot[i]);
+            }
+        }
+
+        // Risk cancels are immediate: they run inline on the event thread, not
+        // through the submit queue. If the follower order is still being created
+        // the flag makes the worker fail it closed instead.
+        private void RequestLinkCancel(OrderLink link)
+        {
+            Order followerOrder = null;
+            lock (link)
+            {
+                if (link.IsTerminal)
+                    return;
+                link.CancelRequested = true;
+                if (link.FollowerOrder != null && link.IsSubmitted)
+                    followerOrder = link.FollowerOrder;
+            }
+
+            if (followerOrder != null)
+                TryCancelOrder(link, followerOrder);
+            else
+                EnqueueLinkSync(link);
+        }
+
+        private void TryCancelOrder(OrderLink link, Order order)
+        {
+            try
+            {
+                SubmitQueue queue = link.Queue;
+                if (queue.Enter())
+                {
+                    try
+                    {
+                        if (IsActiveOrderState(order.OrderState))
+                            link.FollowerAccount.Cancel(new Order[] { order });
+                    }
+                    finally
+                    {
+                        queue.Exit();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine("REPEATER9000 cancel failed: " + ex);
+            }
+        }
+
+        private void CleanupMasterOrder(long masterOrderId)
+        {
+            _links.RemoveMaster(masterOrderId);
+            byte claimed;
+            _copiedLeaderOrders.TryRemove(masterOrderId, out claimed);
+        }
+
+        private void HandleFollowerOrderUpdate(Order order, OrderEventArgs e)
+        {
+            OrderLink link;
+            if (!_links.TryGetByFollowerOrder(order.Id, out link))
+                return;
+
+            OrderState orderState = e.OrderState;
+
+            if (orderState == OrderState.Filled)
+            {
+                lock (link)
+                {
+                    link.IsFilled = true;
+                    link.IsTerminal = true;
+                }
+
+                if (link.IsExit)
+                {
+                    // Follower bracket cleanup must not wait for the master: if a
+                    // follower target fills before the master's, the sibling stop
+                    // is cancelled right here (the shared follower OCO id is the
+                    // venue-side backstop for the same case).
+                    CancelFollowerOcoSiblings(link);
+                    SweepFollowerExitsIfMasterFlat(link);
+                }
+                else
+                {
+                    // Bridge the gap between the entry fill and the position
+                    // becoming visible, so bracket copies are never skipped.
+                    _recentEntryFills[link.ScopeKey] = Stopwatch.GetTimestamp();
+                    RemoveActiveEntryLink(link.ScopeKey);
+                }
+
+                _links.Remove(link);
+            }
+            else if (orderState == OrderState.Cancelled || orderState == OrderState.Rejected)
+            {
+                lock (link)
+                    link.IsTerminal = true;
+
+                if (orderState == OrderState.Rejected && link.IsExit)
+                    CancelFollowerOcoSiblings(link);
+
+                if (!link.IsExit)
+                    RemoveActiveEntryLink(link.ScopeKey);
+
+                _links.Remove(link);
+            }
+        }
+
+        private void CancelFollowerOcoSiblings(OrderLink filledLink)
+        {
+            OrderLink[] members = _links.OcoGroup(filledLink);
+            if (members == null)
+                return;
+
+            for (int i = 0; i < members.Length; i++)
+            {
+                if (!ReferenceEquals(members[i], filledLink))
+                    RequestLinkCancel(members[i]);
+            }
+        }
+
+        private void CancelFollowerOcoGroups(List<OrderLink> links)
+        {
+            OrderLink[] snapshot = OrderLinks.Snapshot(links);
+            for (int i = 0; i < snapshot.Length; i++)
+                CancelFollowerOcoSiblings(snapshot[i]);
+        }
+
+        // Fail closed: after a follower take profit fills and the master is flat,
+        // no copied exit whose bracket already resolved (its follower OCO group
+        // saw a fill, or it is a single-order mapping whose master order is gone)
+        // may stay working. Groups still protecting an open follower position are
+        // left alone. Slow-path reconciliation; runs only on a follower exit fill.
+        private void SweepFollowerExitsIfMasterFlat(OrderLink filledExit)
+        {
+            if (HasOpenPosition(filledExit.MasterAccount, filledExit.Instrument))
+                return;
+
+            string followerName = filledExit.FollowerName;
+            string instrumentName = filledExit.Instrument.FullName;
+
+            foreach (OrderLink link in _links.FollowerOrderLinks())
+            {
+                if (!link.IsExit || link.IsTerminal)
+                    continue;
+                if (!string.Equals(link.FollowerName, followerName, StringComparison.Ordinal))
+                    continue;
+                if (link.Instrument.FullName != instrumentName)
+                    continue;
+
+                bool orphaned = link.FollowerOco.Length == 0
+                    ? link.MasterTerminal
+                    : _links.HasFilledSibling(link);
+
+                if (orphaned)
+                    RequestLinkCancel(link);
+            }
+        }
+
+        // Fail closed: a master exit went terminal but we hold no mapping for it
+        // (e.g. copier restart). Cancel working copied exits we no longer manage.
+        private void ReconcileUnmappedMasterExit(Account masterAccount, Order masterOrder)
+        {
+            FollowerCopyRoute[] routes;
+            if (!_leaderRoutesByName.TryGetValue(masterAccount.Name, out routes))
+                return;
+
+            string instrumentName = masterOrder.Instrument != null
+                ? masterOrder.Instrument.FullName
+                : null;
+            if (instrumentName == null)
+                return;
+
+            for (int i = 0; i < routes.Length; i++)
+            {
+                Account followerAccount = routes[i].Account;
+                try
+                {
+                    List<Order> toCancel = null;
+                    lock (followerAccount.Orders)
+                    {
+                        foreach (Order followerOrder in followerAccount.Orders)
+                        {
+                            if (!IsActiveOrderState(followerOrder.OrderState)) continue;
+                            if (!IsExitOrder(followerAccount, followerOrder)) continue;
+                            if (!string.Equals(followerOrder.Name, "REPEATER9000", StringComparison.Ordinal)) continue;
+                            if (followerOrder.Instrument == null ||
+                                followerOrder.Instrument.FullName != instrumentName) continue;
+                            if (_links.IsMapped(followerOrder.Id)) continue;
+
+                            if (toCancel == null)
+                                toCancel = new List<Order>();
+                            toCancel.Add(followerOrder);
+                        }
+                    }
+                    SubmitQueue queue = routes[i].Queue;
+                    if (toCancel != null && queue.Enter())
+                    {
+                        try
+                        {
+                            followerAccount.Cancel(toCancel);
+                        }
+                        finally
+                        {
+                            queue.Exit();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine("REPEATER9000 exit reconciliation failed: " + ex);
+                }
+            }
+        }
+
+        private void AddActiveEntryLink(string scopeKey)
+        {
+            _activeEntryLinks.AddOrUpdate(scopeKey, 1, (k, current) => current + 1);
+        }
+
+        private void RemoveActiveEntryLink(string scopeKey)
+        {
+            int count = _activeEntryLinks.AddOrUpdate(scopeKey, 0, (k, current) => Math.Max(0, current - 1));
+            if (count == 0)
+                ((ICollection<KeyValuePair<string, int>>)_activeEntryLinks).Remove(
+                    new KeyValuePair<string, int>(scopeKey, 0));
+        }
+
+        // A master exit is only copied to followers that have copied exposure to
+        // protect: a live copied entry order or an open position. This keeps
+        // rejected/skipped followers from receiving naked exit orders.
+        private bool CanCopyExitToFollower(FollowerCopyRoute route, Instrument instrument, string key)
+        {
+            int activeEntries;
+            if (_activeEntryLinks.TryGetValue(key, out activeEntries) && activeEntries > 0)
+                return true;
+
+            long fillTicks;
+            if (_recentEntryFills.TryGetValue(key, out fillTicks))
+            {
+                if (TicksToMilliseconds(Stopwatch.GetTimestamp() - fillTicks) < 10000)
+                    return true;
+                ((ICollection<KeyValuePair<string, long>>)_recentEntryFills).Remove(
+                    new KeyValuePair<string, long>(key, fillTicks));
+            }
+
+            return HasOpenPosition(route.Account, instrument);
+        }
+
+        private static bool HasOpenPosition(Account account, Instrument instrument)
+        {
+            return GetMarketPosition(account, instrument) != MarketPosition.Flat;
+        }
+
+        private static MarketPosition GetMarketPosition(Account account, Instrument instrument)
+        {
+            try
+            {
+                string instrumentName = instrument.FullName;
+                foreach (Position position in account.Positions)
+                {
+                    if (position.MarketPosition != MarketPosition.Flat &&
+                        position.Instrument != null &&
+                        position.Instrument.FullName == instrumentName)
+                        return position.MarketPosition;
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine("REPEATER9000 position lookup failed: " + ex);
+            }
+            return MarketPosition.Flat;
+        }
+
+        private bool ClaimSync(OrderLink link)
+        {
+            return !_workers.IsClosed && Interlocked.Exchange(ref link.SyncQueued, 1) == 0;
+        }
+
+        private void EnqueueLinkSync(OrderLink link)
+        {
+            if (!ClaimSync(link))
+                return;
+            link.Queue.Post(link.SyncRequest);
+        }
+
+        private bool IsCopyableLeaderSubmission(OrderState orderState)
+        {
+            return orderState == OrderState.Submitted ||
+                orderState == OrderState.Accepted ||
+                orderState == OrderState.Working ||
+                orderState == OrderState.TriggerPending;
+        }
+
+        // Entries and ATM stop/target children are all copied; the child orders
+        // carry the master OCO that drives follower-side OCO assignment.
+        private static bool IsCopyableMasterOrder(Order order)
+        {
+            OrderAction action = order.OrderAction;
+            if (action != OrderAction.Buy && action != OrderAction.SellShort &&
+                action != OrderAction.Sell && action != OrderAction.BuyToCover)
+                return false;
+
+            OrderType type = order.OrderType;
+            return type == OrderType.Market || type == OrderType.Limit ||
+                type == OrderType.StopMarket || type == OrderType.StopLimit ||
+                type == OrderType.MIT;
+        }
+
+        // A master order is an exit only if it closes against the master's live
+        // position in that instrument. A Sell placed while flat is a short ENTRY
+        // (NT8 does not reliably use SellShort), so it must copy as an entry.
+        private static bool IsExitOrder(Account account, Order order)
+        {
+            OrderAction action = order.OrderAction;
+            if (action == OrderAction.BuyToCover)
+                return true;
+            if (action == OrderAction.SellShort)
+                return false;
+
+            MarketPosition position = GetMarketPosition(account, order.Instrument);
+            return action == OrderAction.Sell
+                ? position == MarketPosition.Long
+                : position == MarketPosition.Short;
+        }
+
+        private static bool IsActiveOrderState(OrderState state)
+        {
+            return state == OrderState.Submitted || state == OrderState.Accepted ||
+                state == OrderState.Working || state == OrderState.TriggerPending ||
+                state == OrderState.ChangePending || state == OrderState.ChangeSubmitted ||
+                state == OrderState.PartFilled;
+        }
+
+        private static string FollowerScopeKey(string followerName, Instrument instrument)
+        {
+            return followerName + "|" + instrument.FullName;
+        }
+
+        private void AbandonUnsubmittedLink(OrderLink link)
+        {
+            Order followerOrder;
+            lock (link)
+            {
+                link.IsTerminal = true;
+                followerOrder = link.FollowerOrder;
+            }
+            if (!link.IsExit)
+                RemoveActiveEntryLink(link.ScopeKey);
+            if (followerOrder != null)
+                _probe.Forget(followerOrder.Id);
+            _links.Remove(link);
+        }
+
+        // Runs on the follower's submit worker.
+        private void RunRequest(CopyRequest request)
+        {
+            if (request.IsCreate)
+                CopyExecutionToFollower(request);
+            else
+            {
+                Interlocked.Exchange(ref request.Link.SyncQueued, 0);
+                SyncFollowerOrder(request.Link);
+            }
+        }
+
+        private void CopyExecutionToFollower(CopyRequest request)
+        {
+            OrderLink link = request.Link;
+            string followerName = link.FollowerName;
+            Order followerOrder = null;
+
+            try
+            {
+                if (_workers.IsClosed)
+                {
+                    AbandonUnsubmittedLink(link);
+                    return;
+                }
+                double limitPrice = 0;
+                double stopPrice = 0;
+                int quantity = 0;
+                bool abandoned = false;
+                lock (link)
+                {
+                    if (link.CancelRequested || link.IsTerminal)
+                    {
+                        link.IsTerminal = true;
+                        abandoned = true;
+                    }
+                    else
+                    {
+                        limitPrice = link.TargetLimitPrice;
+                        stopPrice = link.TargetStopPrice;
+                        quantity = link.TargetQuantity;
+                    }
+                }
+                if (abandoned)
+                {
+                    AbandonUnsubmittedLink(link);
+                    return;
+                }
+
+                long orderCreatedTicks = Stopwatch.GetTimestamp();
+                followerOrder = link.FollowerAccount.CreateOrder(
+                    link.Instrument,
+                    link.OrderAction,
+                    link.OrderType,
+                    OrderEntry.Automated,
+                    link.TimeInForce,
+                    quantity,
+                    limitPrice,
+                    stopPrice,
+                    link.FollowerOco,
+                    "REPEATER9000",
+                    Core.Globals.MaxDate,
+                    null);
+
+                lock (link)
+                    link.FollowerOrder = followerOrder;
+                _links.MapFollowerOrder(followerOrder.Id, link);
+
+                long beforeSubmitTicks = Stopwatch.GetTimestamp();
+                _probe.Record(followerOrder.Id, followerName, request.MasterReceivedTicks, orderCreatedTicks,
+                    beforeSubmitTicks, beforeSubmitTicks, request.MasterReceivedUtc);
+
+                if (link.Queue.Enter())
+                {
+                    try
+                    {
+                        lock (link)
+                        {
+                            if (link.CancelRequested || link.IsTerminal)
+                                abandoned = true;
+                        }
+                        if (!abandoned)
+                            link.FollowerAccount.Submit(new Order[] { followerOrder });
+                    }
+                    finally
+                    {
+                        link.Queue.Exit();
+                    }
+                }
+                else
+                    abandoned = true;
+                if (abandoned)
+                {
+                    AbandonUnsubmittedLink(link);
+                    return;
+                }
+
+                long afterSubmitTicks = Stopwatch.GetTimestamp();
+                _probe.Record(followerOrder.Id, followerName, request.MasterReceivedTicks, orderCreatedTicks,
+                    beforeSubmitTicks, afterSubmitTicks, request.MasterReceivedUtc);
+
+                bool cancelNow = false;
+                bool resync = false;
+                lock (link)
+                {
+                    link.IsSubmitted = true;
+                    if (link.CancelRequested)
+                        cancelNow = true;
+                    else if (link.TargetLimitPrice != limitPrice ||
+                        link.TargetStopPrice != stopPrice ||
+                        link.TargetQuantity != quantity)
+                        resync = true;
+                }
+
+                // The master may have moved or cancelled the order while this
+                // submit was in flight; converge before going back to the queue.
+                if (cancelNow)
+                    TryCancelOrder(link, followerOrder);
+                else if (resync)
+                    SyncFollowerOrder(link);
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine("REPEATER9000 follower copy failed: " + ex);
+                lock (link)
+                    link.IsTerminal = true;
+                if (!link.IsExit)
+                    RemoveActiveEntryLink(link.ScopeKey);
+                if (followerOrder != null)
+                    _probe.Forget(followerOrder.Id);
+                _links.Remove(link);
+
+                _reportStatus(string.Format("Error copying to {0}: {1}", followerName, ex.Message));
+            }
+        }
+
+        // Converge a mapped follower order to the master's latest state: cancel
+        // if the master went away, otherwise Change price/quantity in place.
+        private void SyncFollowerOrder(OrderLink link)
+        {
+            if (_workers.IsClosed)
+                return;
+            Order followerOrder;
+            bool cancelRequested;
+            double limitPrice;
+            double stopPrice;
+            int quantity;
+
+            lock (link)
+            {
+                if (link.IsTerminal || link.FollowerOrder == null || !link.IsSubmitted)
+                    return;
+                followerOrder = link.FollowerOrder;
+                cancelRequested = link.CancelRequested;
+                limitPrice = link.TargetLimitPrice;
+                stopPrice = link.TargetStopPrice;
+                quantity = link.TargetQuantity;
+            }
+
+            if (cancelRequested)
+            {
+                TryCancelOrder(link, followerOrder);
+                return;
+            }
+
+            if (!IsActiveOrderState(followerOrder.OrderState))
+                return;
+
+            try
+            {
+                bool changed = false;
+                OrderType orderType = followerOrder.OrderType;
+
+                if ((orderType == OrderType.Limit || orderType == OrderType.StopLimit) &&
+                    limitPrice > 0 && followerOrder.LimitPrice != limitPrice)
+                {
+                    followerOrder.LimitPriceChanged = limitPrice;
+                    changed = true;
+                }
+
+                if ((orderType == OrderType.StopMarket || orderType == OrderType.StopLimit ||
+                    orderType == OrderType.MIT) &&
+                    stopPrice > 0 && followerOrder.StopPrice != stopPrice)
+                {
+                    followerOrder.StopPriceChanged = stopPrice;
+                    changed = true;
+                }
+
+                if (quantity > 0 && followerOrder.Quantity != quantity)
+                {
+                    followerOrder.QuantityChanged = quantity;
+                    changed = true;
+                }
+
+                SubmitQueue queue = link.Queue;
+                if (changed && queue.Enter())
+                {
+                    try
+                    {
+                        link.FollowerAccount.Change(new Order[] { followerOrder });
+                    }
+                    finally
+                    {
+                        queue.Exit();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine("REPEATER9000 follower sync failed: " + ex);
+            }
+        }
+
+        private static double TicksToMilliseconds(long ticks)
+        {
+            return ticks * 1000.0 / Stopwatch.Frequency;
+        }
+
+        #endregion
+
+        #region JIT Warm-up
+
+        // JIT the copier ahead of the first trade. Otherwise the first copy of the
+        // session compiles and loads, on the account event thread, this class, its
+        // nested types and every generic collection they hold (including the
+        // collections' own node and segment types), delaying every follower.
+        private static void PrepareEventPath()
+        {
+            const System.Reflection.BindingFlags members = System.Reflection.BindingFlags.DeclaredOnly |
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static |
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+            // Nested types of nested types too: the modules' own lambda and iterator classes.
+            List<Type> types = new List<Type>(typeof(Repeater9000Copier).GetNestedTypes(members));
+            for (int n = 0; n < types.Count; n++)
+                types.AddRange(types[n].GetNestedTypes(members));
+            types.Add(typeof(Repeater9000Copier));
+            HashSet<Type> seen = new HashSet<Type>(types);
+            int ownTypes = types.Count;
+            GC.KeepAlive(DateTime.UtcNow); // its first call pays a one-time setup (~10 us)
+            for (int t = 0; t < ownTypes; t++)
+            {
+                if (!types[t].ContainsGenericParameters)
+                    System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(types[t].TypeHandle);
+                foreach (System.Reflection.FieldInfo field in types[t].GetFields(members))
+                    AddGenericType(field.FieldType, types, seen);
+            }
+
+            foreach (Type type in types)
+            {
+                if (type.ContainsGenericParameters)
+                    continue;
+                RuntimeTypeHandle[] instantiation = null;
+                if (type.IsGenericType)
+                {
+                    Type[] arguments = type.GetGenericArguments();
+                    instantiation = new RuntimeTypeHandle[arguments.Length];
+                    for (int i = 0; i < arguments.Length; i++)
+                        instantiation[i] = arguments[i].TypeHandle;
+                }
+
+                List<System.Reflection.MethodBase> methods =
+                    new List<System.Reflection.MethodBase>(type.GetMethods(members));
+                methods.AddRange(type.GetConstructors(members));
+                foreach (System.Reflection.MethodBase method in methods)
+                {
+                    if (method.IsAbstract || method.ContainsGenericParameters)
+                        continue;
+                    try
+                    {
+                        System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(method.MethodHandle, instantiation);
+                    }
+                    catch (Exception)
+                    {
+                        // Best effort: a method that cannot be prepared JITs on its first call.
+                    }
+                }
+            }
+        }
+
+        // A closed generic type (or array of one) plus its generic definition's nested
+        // types closed over the same arguments: dictionary nodes, queue segments.
+        private static void AddGenericType(Type type, List<Type> types, HashSet<Type> seen)
+        {
+            while (type.IsArray)
+                type = type.GetElementType();
+            if (!type.IsGenericType || type.ContainsGenericParameters || !seen.Add(type))
+                return;
+            types.Add(type);
+            Type[] arguments = type.GetGenericArguments();
+
+            // Struct keys: the default comparer is built by reflection and JIT-compiled
+            // on first use (over 100 us on the first copy); build and prepare it now.
+            foreach (Type argument in arguments)
+            {
+                if (!argument.IsValueType)
+                    continue;
+                object comparer = typeof(EqualityComparer<>).MakeGenericType(argument)
+                    .GetProperty("Default").GetValue(null, null);
+                if (seen.Add(comparer.GetType()))
+                    types.Add(comparer.GetType());
+            }
+            foreach (Type nested in type.GetGenericTypeDefinition().GetNestedTypes(
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
+            {
+                if (!nested.IsGenericTypeDefinition || nested.GetGenericArguments().Length != arguments.Length)
+                    continue;
+                try
+                {
+                    AddGenericType(nested.MakeGenericType(arguments), types, seen);
+                }
+                catch (ArgumentException)
+                {
+                    // The nested type's constraints reject these arguments; skip it.
+                }
+            }
+        }
+
+        #endregion
+
+        #region Routes and Links
+
+        private sealed class FollowerCopyRoute
+        {
+            public readonly string FollowerName;
+            public readonly Account Account;
+            public readonly SubmitQueue Queue;
+            private Tuple<Instrument, string> _scopeKey; // last instrument's key; immutable, so races only miss
+
+            public FollowerCopyRoute(string followerName, Account account, SubmitQueue queue)
+            {
+                FollowerName = followerName;
+                Account = account;
+                Queue = queue;
+            }
+
+            public string ScopeKey(Instrument instrument)
+            {
+                Tuple<Instrument, string> entry = _scopeKey;
+                if (entry == null || !ReferenceEquals(entry.Item1, instrument))
+                    _scopeKey = entry = Tuple.Create(instrument, FollowerScopeKey(FollowerName, instrument));
+                return entry.Item2;
+            }
+        }
+
+        // One mapped follower order per master order per follower account. The
+        // master ATM is the source of truth; the link carries the latest master
+        // state (Target*) that the follower order must converge to. The link is
+        // its own lock: lock (link) guards FollowerOrder and the Target* fields.
+        private sealed class OrderLink
+        {
+            public readonly Account MasterAccount;
+            public readonly long MasterOrderId;
+            public readonly string MasterOco;
+            public readonly string FollowerName;
+            public readonly Account FollowerAccount;
+            public readonly Instrument Instrument;
+            public readonly OrderAction OrderAction;
+            public readonly OrderType OrderType;
+            public readonly TimeInForce TimeInForce;
+            public readonly string FollowerOco;
+            public readonly string ScopeKey;         // FollowerScopeKey(follower, instrument)
+            public readonly bool IsExit;
+            public readonly SubmitQueue Queue;       // the follower's submit worker
+            public readonly CopyRequest SyncRequest; // reused: SyncQueued allows one in flight
+
+            public Order FollowerOrder;          // assigned once by the submit worker (under the lock)
+            public volatile bool IsSubmitted;
+            public volatile bool CancelRequested;
+            public volatile bool IsTerminal;     // follower order reached a terminal state
+            public volatile bool IsFilled;       // follower order fully filled
+            public volatile bool MasterTerminal; // master order filled/cancelled/rejected
+            public int SyncQueued;
+
+            public double TargetLimitPrice;      // master-side values, under the lock
+            public double TargetStopPrice;
+            public int TargetQuantity;           // follower-scaled quantity, under the lock
+
+            public OrderLink(Account masterAccount, long masterOrderId, string masterOco,
+                FollowerCopyRoute route, string scopeKey, Instrument instrument,
+                OrderAction orderAction, OrderType orderType, TimeInForce timeInForce,
+                string followerOco, bool isExit, int quantity, double limitPrice, double stopPrice)
+            {
+                MasterAccount = masterAccount;
+                MasterOrderId = masterOrderId;
+                MasterOco = masterOco;
+                FollowerName = route.FollowerName;
+                FollowerAccount = route.Account;
+                Instrument = instrument;
+                OrderAction = orderAction;
+                OrderType = orderType;
+                TimeInForce = timeInForce;
+                FollowerOco = followerOco;
+                ScopeKey = scopeKey;
+                IsExit = isExit;
+                Queue = route.Queue;
+                SyncRequest = new CopyRequest(this);
+                TargetQuantity = quantity;
+                TargetLimitPrice = limitPrice;
+                TargetStopPrice = stopPrice;
+            }
+        }
+
+        private sealed class CopyRequest
+        {
+            public readonly OrderLink Link;
+            public readonly bool IsCreate;
+            public readonly long MasterReceivedTicks;
+            public readonly DateTime MasterReceivedUtc;
+            public WorkBatch Batch; // set by SubmitQueue.Post / WorkBatch.Add, read by the worker
+
+            public CopyRequest(OrderLink link, long masterReceivedTicks,
+                DateTime masterReceivedUtc)
+            {
+                Link = link;
+                IsCreate = true;
+                MasterReceivedTicks = masterReceivedTicks;
+                MasterReceivedUtc = masterReceivedUtc;
+            }
+
+            public CopyRequest(OrderLink link)
+            {
+                Link = link;
+                IsCreate = false;
+            }
+        }
+
+        // Every index over the live links, and the follower OCO ids. All maps are
+        // touched from account event threads and submit workers, so they are
+        // concurrent.
+        private sealed class OrderLinks
+        {
+            private readonly ConcurrentDictionary<LinkKey, OrderLink> _linksByMasterFollower =
+                new ConcurrentDictionary<LinkKey, OrderLink>();                                 // LinkKey(masterOrderId, followerName) -> link
+            private readonly ConcurrentDictionary<long, OrderLink> _linksByFollowerOrderId =
+                new ConcurrentDictionary<long, OrderLink>();                                    // follower order id -> link
+            private readonly ConcurrentDictionary<long, List<OrderLink>> _linksByMasterOrderId =
+                new ConcurrentDictionary<long, List<OrderLink>>();                              // master order id -> all follower links
+            private readonly ConcurrentDictionary<string, string> _followerOcoByMasterOco =
+                new ConcurrentDictionary<string, string>(StringComparer.Ordinal);              // masterOco|followerName -> follower OCO id
+            private readonly ConcurrentDictionary<string, List<OrderLink>> _followerOcoGroups =
+                new ConcurrentDictionary<string, List<OrderLink>>(StringComparer.Ordinal);     // follower OCO id -> member links
+            private readonly ConcurrentDictionary<string, byte> _masterOcoFillSeen =
+                new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);                // master OCO ids that had a member fill
+
+            public bool IsEmpty
+            {
+                get { return _linksByMasterFollower.IsEmpty; }
+            }
+
+            // One follower OCO id per master OCO group per follower; "" without a master OCO.
+            public string FollowerOco(string masterOco, string followerName)
+            {
+                if (masterOco.Length == 0)
+                    return string.Empty;
+                return _followerOcoByMasterOco.GetOrAdd(
+                    masterOco + "|" + followerName, k => "RPT9K" + Guid.NewGuid().ToString("N"));
+            }
+
+            // False if the follower already has a link for this master order.
+            public bool TryAdd(OrderLink link)
+            {
+                return _linksByMasterFollower.TryAdd(new LinkKey(link.MasterOrderId, link.FollowerName), link);
+            }
+
+            public void JoinOcoGroup(OrderLink link)
+            {
+                if (link.FollowerOco.Length == 0)
+                    return;
+
+                List<OrderLink> group = _followerOcoGroups.GetOrAdd(link.FollowerOco,
+                    k => new List<OrderLink>());
+                lock (group)
+                    group.Add(link);
+            }
+
+            public void AddMaster(long masterOrderId, List<OrderLink> links)
+            {
+                _linksByMasterOrderId[masterOrderId] = links;
+            }
+
+            public bool TryGetMaster(long masterOrderId, out List<OrderLink> links)
+            {
+                return _linksByMasterOrderId.TryGetValue(masterOrderId, out links);
+            }
+
+            public void RemoveMaster(long masterOrderId)
+            {
+                List<OrderLink> links;
+                _linksByMasterOrderId.TryRemove(masterOrderId, out links);
+            }
+
+            public void MapFollowerOrder(long followerOrderId, OrderLink link)
+            {
+                _linksByFollowerOrderId[followerOrderId] = link;
+            }
+
+            public bool TryGetByFollowerOrder(long followerOrderId, out OrderLink link)
+            {
+                return _linksByFollowerOrderId.TryGetValue(followerOrderId, out link);
+            }
+
+            public bool IsMapped(long followerOrderId)
+            {
+                return _linksByFollowerOrderId.ContainsKey(followerOrderId);
+            }
+
+            // Live enumeration, not a snapshot: links mapped or removed meanwhile may be missed.
+            public IEnumerable<OrderLink> FollowerOrderLinks()
+            {
+                foreach (KeyValuePair<long, OrderLink> pair in _linksByFollowerOrderId)
+                    yield return pair.Value;
+            }
+
+            // A snapshot of the link's follower OCO group, the link included; null without one.
+            public OrderLink[] OcoGroup(OrderLink link)
+            {
+                if (link.FollowerOco.Length == 0)
+                    return null;
+
+                List<OrderLink> group;
+                if (!_followerOcoGroups.TryGetValue(link.FollowerOco, out group))
+                    return null;
+
+                return Snapshot(group);
+            }
+
+            public bool HasFilledSibling(OrderLink link)
+            {
+                OrderLink[] members = OcoGroup(link);
+                if (members == null)
+                    return false;
+
+                for (int i = 0; i < members.Length; i++)
+                {
+                    if (!ReferenceEquals(members[i], link) && members[i].IsFilled)
+                        return true;
+                }
+                return false;
+            }
+
+            public void NoteMasterOcoFill(string masterOco)
+            {
+                if (!string.IsNullOrEmpty(masterOco))
+                    _masterOcoFillSeen[masterOco] = 1;
+            }
+
+            public bool MasterOcoFilled(string masterOco)
+            {
+                return !string.IsNullOrEmpty(masterOco) && _masterOcoFillSeen.ContainsKey(masterOco);
+            }
+
+            public void Remove(OrderLink link)
+            {
+                OrderLink removed;
+                _linksByMasterFollower.TryRemove(new LinkKey(link.MasterOrderId, link.FollowerName), out removed);
+
+                Order followerOrder;
+                lock (link)
+                    followerOrder = link.FollowerOrder;
+                if (followerOrder != null)
+                {
+                    OrderLink byId;
+                    _linksByFollowerOrderId.TryRemove(followerOrder.Id, out byId);
+                }
+
+                List<OrderLink> masterLinks;
+                if (_linksByMasterOrderId.TryGetValue(link.MasterOrderId, out masterLinks))
+                {
+                    lock (masterLinks)
+                        masterLinks.Remove(link);
+                }
+
+                // Filled links stay in their OCO group list as fill memory until the
+                // whole group is terminal; then the group record is dropped.
+                if (link.FollowerOco.Length > 0)
+                {
+                    List<OrderLink> group;
+                    if (_followerOcoGroups.TryGetValue(link.FollowerOco, out group))
+                    {
+                        bool allTerminal = true;
+                        lock (group)
+                        {
+                            for (int i = 0; i < group.Count; i++)
+                            {
+                                if (!group[i].IsTerminal)
+                                {
+                                    allTerminal = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (allTerminal)
+                        {
+                            List<OrderLink> gone;
+                            _followerOcoGroups.TryRemove(link.FollowerOco, out gone);
+                            string followerOco;
+                            _followerOcoByMasterOco.TryRemove(
+                                link.MasterOco + "|" + link.FollowerName, out followerOco);
+                            if (!HasFollowerOcoMappings(link.MasterOco))
+                            {
+                                byte fillSeen;
+                                _masterOcoFillSeen.TryRemove(link.MasterOco, out fillSeen);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // .Keys is a locked point-in-time snapshot on purpose: a live enumeration can
+            // miss a mapping added and another removed mid-scan, and drop the fill memory.
+            private bool HasFollowerOcoMappings(string masterOco)
+            {
+                string prefix = masterOco + "|";
+                foreach (string key in _followerOcoByMasterOco.Keys)
+                    if (key.StartsWith(prefix, StringComparison.Ordinal))
+                        return true;
+                return false;
+            }
+
+            public static OrderLink[] Snapshot(List<OrderLink> links)
+            {
+                lock (links)
+                    return links.ToArray();
+            }
+
+            // Allocation-free key for _linksByMasterFollower (master order id, follower name).
+            private struct LinkKey : IEquatable<LinkKey>
+            {
+                private readonly long _masterOrderId;
+                private readonly string _followerName;
+
+                public LinkKey(long masterOrderId, string followerName)
+                {
+                    _masterOrderId = masterOrderId;
+                    _followerName = followerName;
+                }
+
+                public bool Equals(LinkKey other)
+                {
+                    return _masterOrderId == other._masterOrderId &&
+                        string.Equals(_followerName, other._followerName, StringComparison.Ordinal);
+                }
+
+                public override bool Equals(object obj)
+                {
+                    return obj is LinkKey && Equals((LinkKey)obj);
+                }
+
+                public override int GetHashCode()
+                {
+                    return _masterOrderId.GetHashCode() ^ _followerName.GetHashCode();
+                }
+            }
+        }
+
+        #endregion
+
+        #region Submit Workers
+
+        // One worker thread per follower account runs that follower's requests in
+        // order. Close is the shutdown fence: it holds every SubmitGate while it sets
+        // _isDisposed, and every account call re-checks _isDisposed under its gate.
+        private sealed class SubmitWorkers
+        {
+            private readonly Action<CopyRequest> _run;
+            private readonly Dictionary<string, SubmitQueue> _submitQueues =
+                new Dictionary<string, SubmitQueue>(StringComparer.Ordinal); // follower name -> worker; configuring (window) thread only
+            private volatile bool _isDisposed;
+
+            public SubmitWorkers(Action<CopyRequest> run)
+            {
+                _run = run;
+            }
+
+            public bool IsClosed
+            {
+                get { return _isDisposed; }
+            }
+
+            // Direct enumeration: no snapshot.
+            public bool IsIdle
+            {
+                get
+                {
+                    foreach (SubmitQueue queue in _submitQueues.Values)
+                    {
+                        if (!queue.IsIdle)
+                            return false;
+                    }
+                    return true;
+                }
+            }
+
+            // The follower's queue; its worker thread starts with it.
+            public SubmitQueue For(string followerName)
+            {
+                SubmitQueue queue;
+                if (_submitQueues.TryGetValue(followerName, out queue))
+                    return queue;
+
+                queue = new SubmitQueue(this);
+                _submitQueues[followerName] = queue;
+                try
+                {
+                    Thread worker = new Thread(() => ProcessSubmitQueue(queue));
+                    worker.IsBackground = true;
+                    worker.Name = "REPEATER9000 " + followerName;
+                    worker.Start();
+                }
+                catch
+                {
+                    // Never keep a queue without its worker; the next rebuild retries the start.
+                    _submitQueues.Remove(followerName);
+                    throw;
+                }
+                return queue;
+            }
+
+            public void Close()
+            {
+                // Same cutoff as one global gate: wait until no follower account call is in
+                // flight, then stop new ones (each re-checks _isDisposed under its gate).
+                DisposeUnderGates(new List<SubmitQueue>(_submitQueues.Values), 0);
+
+                foreach (SubmitQueue queue in _submitQueues.Values)
+                {
+                    try
+                    {
+                        queue.Stop();
+                    }
+                    catch (Exception ex)
+                    {
+                        Trace.WriteLine("REPEATER9000 submit worker stop failed: " + ex);
+                    }
+                }
+            }
+
+            private void DisposeUnderGates(List<SubmitQueue> queues, int index)
+            {
+                if (index == queues.Count)
+                {
+                    _isDisposed = true;
+                    return;
+                }
+                lock (queues[index].SubmitGate)
+                    DisposeUnderGates(queues, index + 1);
+            }
+
+            private void ProcessSubmitQueue(SubmitQueue queue)
+            {
+                try
+                {
+                    CopyRequest request;
+                    while ((request = queue.Take()) != null)
+                    {
+                        try
+                        {
+                            // Help wake the rest of this request's batch before doing our own work.
+                            if (request.Batch != null)
+                                request.Batch.Help();
+                            if (!_isDisposed)
+                                _run(request);
+                        }
+                        catch (Exception ex)
+                        {
+                            Trace.WriteLine("REPEATER9000 submit worker failed: " + ex);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine("REPEATER9000 submit worker terminated: " + ex);
+                }
+            }
+        }
+
+        // One per follower account, created with its route on the window thread.
+        // SubmitGate serializes that account's API calls (never across accounts,
+        // so one follower's slow Submit cannot stall every other copy).
+        //
+        // A worker that runs dry parks on a kernel event at once; Post pays for a
+        // kernel wake only when the worker is parked. Spinning before parking was
+        // measured and loses: a spinning worker competes for the core with the
+        // event thread and the other workers, so it is slower under load and burns
+        // CPU. ManualResetEventSlim is not used for the same reason: it spins before
+        // it blocks, and it blocks and wakes through a lock and Monitor.Wait/Pulse,
+        // which made waking 20 parked workers slower than an AutoResetEvent.
+        private sealed class SubmitQueue
+        {
+            private const int Running = 0, Parked = 1;
+
+            public readonly object SubmitGate = new object(); // locked only by SubmitWorkers.DisposeUnderGates and Enter/Exit
+            private readonly SubmitWorkers _workers;
+            private readonly ConcurrentQueue<CopyRequest> _requests = new ConcurrentQueue<CopyRequest>();
+            private volatile bool _isCompleted;
+            private int _state; // Running or Parked; written only by the worker
+            private readonly AutoResetEvent _wake = new AutoResetEvent(false);
+
+            public SubmitQueue(SubmitWorkers workers)
+            {
+                _workers = workers;
+            }
+
+            public bool IsIdle
+            {
+                get { return _isCompleted || (_requests.IsEmpty && Volatile.Read(ref _state) == Parked); }
+            }
+
+            // Takes the account's gate for one API call. False, with the gate already
+            // released, once the workers are closed: the call must not run.
+            public bool Enter()
+            {
+                Monitor.Enter(SubmitGate);
+                if (_workers.IsClosed)
+                {
+                    Monitor.Exit(SubmitGate);
+                    return false;
+                }
+                return true;
+            }
+
+            public void Exit()
+            {
+                Monitor.Exit(SubmitGate);
+            }
+
+            public void Post(CopyRequest request)
+            {
+                request.Batch = null;
+                _requests.Enqueue(request); // interlocked: ordered before the State read
+                WakeIfParked();
+            }
+
+            // WorkBatch.Add: the batch wakes the worker once every request is queued.
+            public void Enqueue(CopyRequest request)
+            {
+                _requests.Enqueue(request);
+            }
+
+            // The caller must have enqueued (or seen enqueued) the request first.
+            public void WakeIfParked()
+            {
+                if (Volatile.Read(ref _state) == Parked)
+                    _wake.Set();
+            }
+
+            public void Stop()
+            {
+                _isCompleted = true;
+                _wake.Set();
+            }
+
+            // Blocks until a request arrives; null once stopped.
+            public CopyRequest Take()
+            {
+                CopyRequest request;
+                while (!_isCompleted)
+                {
+                    if (_requests.TryDequeue(out request))
+                        return request;
+
+                    // Full fence before the re-check pairs with Post: either Post sees
+                    // Parked and wakes us, or we see its request and skip the wait.
+                    Interlocked.Exchange(ref _state, Parked);
+                    if (_requests.IsEmpty && !_isCompleted)
+                        _wake.WaitOne();
+                    Volatile.Write(ref _state, Running);
+                }
+                return null;
+            }
+        }
+
+        // Requests for several followers raised by one order event. All of them are
+        // queued before any worker is woken; the posting thread then rings the
+        // workers in order and every worker it wakes helps ring the rest, so N
+        // parked workers are awake after a few wake latencies instead of N
+        // back-to-back kernel calls on NinjaTrader's event thread.
+        private sealed class WorkBatch
+        {
+            private readonly SubmitQueue[] _queues; // capacity = most requests the caller can add
+            private int _count;
+            private int _next;
+            private volatile bool _armed;
+
+            public WorkBatch(int capacity)
+            {
+                _queues = new SubmitQueue[capacity];
+            }
+
+            public void Add(SubmitQueue queue, CopyRequest request)
+            {
+                request.Batch = this;
+                queue.Enqueue(request);
+                _queues[_count++] = queue;
+            }
+
+            // Posting thread, after the last Add.
+            public void Wake()
+            {
+                _armed = true;
+                Help();
+            }
+
+            // Rings every worker nobody has rung yet; woken workers call it too.
+            public void Help()
+            {
+                if (!_armed)
+                    return;
+                int i;
+                while ((i = Interlocked.Increment(ref _next) - 1) < _count)
+                    _queues[i].WakeIfParked();
+            }
+        }
+
+        #endregion
+
+        #region Latency Probe
+
+        // Off unless enabled. Keeps the copy timestamps of each submitted follower
+        // order and appends one CSV row when that order part-fills, fills, is
+        // cancelled or is rejected.
+        private sealed class LatencyProbe
+        {
+            private static readonly string LatencyProbeFilePath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                "NinjaTrader 8", "Repeater9000LatencyProbe.csv");
+            private static readonly object LatencyProbeFileLock = new object();
+            private const string LatencyProbeHeader = "RecordedUtc,OrderId,Follower,OrderState,MasterExecutionReceivedUtc,OrderCreatedUtc,BeforeSubmitUtc,AfterSubmitUtc,FollowerOrderUpdateUtc,MasterExecutionReceivedTicks,OrderCreatedTicks,BeforeSubmitTicks,AfterSubmitTicks,FollowerOrderUpdateTicks,OrderCreateDelayMs,SubmitDelayMs,SubmitCallMs,OrderUpdateDelayMs,FillDelayMs";
+
+            private readonly ConcurrentDictionary<long, PendingOrderInfo> _pendingOrders =
+                new ConcurrentDictionary<long, PendingOrderInfo>();
+            private bool _enabled;
+
+            // Every set applies: on creates the CSV file, off forgets the pending rows.
+            public bool Enabled
+            {
+                get { return _enabled; }
+                set
+                {
+                    _enabled = value;
+                    if (value)
+                        EnsureLatencyProbeFile();
+                    else
+                        _pendingOrders.Clear();
+                }
+            }
+
+            public void Record(long followerOrderId, string followerName, long masterReceivedTicks, long orderCreatedTicks,
+                long beforeSubmitTicks, long afterSubmitTicks, DateTime masterReceivedUtc)
+            {
+                if (!_enabled)
+                    return;
+                _pendingOrders[followerOrderId] = new PendingOrderInfo(followerName, masterReceivedTicks,
+                    orderCreatedTicks, beforeSubmitTicks, afterSubmitTicks, masterReceivedUtc);
+            }
+
+            public void Forget(long followerOrderId)
+            {
+                PendingOrderInfo pending;
+                _pendingOrders.TryRemove(followerOrderId, out pending);
+            }
+
+            public void OnOrderUpdate(Order order, OrderState orderState, long nowTicks)
+            {
+                if (orderState != OrderState.Cancelled && orderState != OrderState.Rejected &&
+                    orderState != OrderState.PartFilled && orderState != OrderState.Filled)
+                    return;
+
+                if (!_enabled)
+                    return;
+
+                long orderId = order.Id;
+                PendingOrderInfo pendingOrder;
+
+                if (orderState == OrderState.Cancelled || orderState == OrderState.Rejected ||
+                    orderState == OrderState.Filled)
+                {
+                    if (!_pendingOrders.TryRemove(orderId, out pendingOrder))
+                        return;
+                }
+                else if (!_pendingOrders.TryGetValue(orderId, out pendingOrder))
+                    return;
+
+                WriteLatencyProbeAsync(pendingOrder, order, orderState, nowTicks);
+            }
+
+            private static DateTime ProbeUtc(PendingOrderInfo pendingOrder, long timestamp)
+            {
+                return pendingOrder.MasterReceivedUtc.AddSeconds(
+                    (timestamp - pendingOrder.MasterReceivedTimestamp) / (double)Stopwatch.Frequency);
+            }
+
+            // Only the timestamp is taken on the event thread; formatting and file I/O
+            // run on the thread pool so the probe does not delay the next order event.
+            private void WriteLatencyProbeAsync(PendingOrderInfo pendingOrder, Order order,
+                OrderState orderState, long orderUpdateTimestamp)
+            {
+                long orderId = order.Id;
+                DateTime recordedUtc = DateTime.UtcNow;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        string row = BuildLatencyProbeRow(pendingOrder, orderId, orderState,
+                            orderUpdateTimestamp, recordedUtc);
+                        lock (LatencyProbeFileLock)
+                        {
+                            string directory = Path.GetDirectoryName(LatencyProbeFilePath);
+                            if (!string.IsNullOrEmpty(directory))
+                                Directory.CreateDirectory(directory);
+
+                            bool writeHeader = !File.Exists(LatencyProbeFilePath);
+                            using (StreamWriter writer = new StreamWriter(LatencyProbeFilePath, true))
+                            {
+                                if (writeHeader)
+                                    writer.WriteLine(LatencyProbeHeader);
+                                writer.WriteLine(row);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Trace.WriteLine("REPEATER9000 latency write failed: " + ex);
+                    }
+                });
+            }
+
+            private void EnsureLatencyProbeFile()
+            {
+                lock (LatencyProbeFileLock)
+                {
+                    string directory = Path.GetDirectoryName(LatencyProbeFilePath);
+                    if (!string.IsNullOrEmpty(directory))
+                        Directory.CreateDirectory(directory);
+
+                    if (File.Exists(LatencyProbeFilePath))
+                        return;
+
+                    using (StreamWriter writer = new StreamWriter(LatencyProbeFilePath, false))
+                        writer.WriteLine(LatencyProbeHeader);
+                }
+            }
+
+            private static string BuildLatencyProbeRow(PendingOrderInfo pendingOrder, long orderId,
+                OrderState orderState, long orderUpdateTimestamp, DateTime recordedUtc)
+            {
+                double orderCreateDelayMs = TicksToMilliseconds(
+                    pendingOrder.OrderCreatedTimestamp - pendingOrder.MasterReceivedTimestamp);
+                double submitDelayMs = TicksToMilliseconds(
+                    pendingOrder.BeforeSubmitTimestamp - pendingOrder.MasterReceivedTimestamp);
+                double submitCallMs = TicksToMilliseconds(
+                    pendingOrder.AfterSubmitTimestamp - pendingOrder.BeforeSubmitTimestamp);
+                double orderUpdateDelayMs = TicksToMilliseconds(
+                    orderUpdateTimestamp - pendingOrder.AfterSubmitTimestamp);
+                string fillDelayMs = orderState == OrderState.Filled
+                    ? orderUpdateDelayMs.ToString("F3", CultureInfo.InvariantCulture)
+                    : string.Empty;
+
+                return string.Join(",",
+                    recordedUtc.ToString("O", CultureInfo.InvariantCulture),
+                    orderId.ToString(CultureInfo.InvariantCulture),
+                    Csv(pendingOrder.FollowerName),
+                    Csv(orderState.ToString()),
+                    pendingOrder.MasterReceivedUtc.ToString("O", CultureInfo.InvariantCulture),
+                    ProbeUtc(pendingOrder, pendingOrder.OrderCreatedTimestamp).ToString("O", CultureInfo.InvariantCulture),
+                    ProbeUtc(pendingOrder, pendingOrder.BeforeSubmitTimestamp).ToString("O", CultureInfo.InvariantCulture),
+                    ProbeUtc(pendingOrder, pendingOrder.AfterSubmitTimestamp).ToString("O", CultureInfo.InvariantCulture),
+                    ProbeUtc(pendingOrder, orderUpdateTimestamp).ToString("O", CultureInfo.InvariantCulture),
+                    pendingOrder.MasterReceivedTimestamp.ToString(CultureInfo.InvariantCulture),
+                    pendingOrder.OrderCreatedTimestamp.ToString(CultureInfo.InvariantCulture),
+                    pendingOrder.BeforeSubmitTimestamp.ToString(CultureInfo.InvariantCulture),
+                    pendingOrder.AfterSubmitTimestamp.ToString(CultureInfo.InvariantCulture),
+                    orderUpdateTimestamp.ToString(CultureInfo.InvariantCulture),
+                    orderCreateDelayMs.ToString("F3", CultureInfo.InvariantCulture),
+                    submitDelayMs.ToString("F3", CultureInfo.InvariantCulture),
+                    submitCallMs.ToString("F3", CultureInfo.InvariantCulture),
+                    orderUpdateDelayMs.ToString("F3", CultureInfo.InvariantCulture),
+                    fillDelayMs);
+            }
+
+            private static string Csv(string value)
+            {
+                if (string.IsNullOrEmpty(value))
+                    return string.Empty;
+
+                if (value.IndexOfAny(new char[] { ',', '"', '\r', '\n' }) < 0)
+                    return value;
+
+                return "\"" + value.Replace("\"", "\"\"") + "\"";
+            }
+
+            private struct PendingOrderInfo
+            {
+                public readonly string FollowerName;
+                public readonly long MasterReceivedTimestamp;
+                public readonly long OrderCreatedTimestamp;
+                public readonly long BeforeSubmitTimestamp;
+                public readonly long AfterSubmitTimestamp;
+                public readonly DateTime MasterReceivedUtc;
+
+                public PendingOrderInfo(string followerName, long masterReceivedTimestamp,
+                    long orderCreatedTimestamp, long beforeSubmitTimestamp, long afterSubmitTimestamp,
+                    DateTime masterReceivedUtc)
+                {
+                    FollowerName = followerName;
+                    MasterReceivedTimestamp = masterReceivedTimestamp;
+                    OrderCreatedTimestamp = orderCreatedTimestamp;
+                    BeforeSubmitTimestamp = beforeSubmitTimestamp;
+                    AfterSubmitTimestamp = afterSubmitTimestamp;
+                    MasterReceivedUtc = masterReceivedUtc;
+                }
+            }
+        }
+
+        #endregion
     }
 
     #endregion
