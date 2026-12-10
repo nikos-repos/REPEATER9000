@@ -1058,6 +1058,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private readonly OrderLinks _links = new OrderLinks();
         private readonly SubmitWorkers _workers;
         private readonly LatencyProbe _probe = new LatencyProbe();
+        private readonly Action<OrderLink> _cancelIfOrphaned; // the exit sweep's visitor, allocated once
         private bool _isCopyingEnabled;
 
         #endregion
@@ -1068,6 +1069,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             _reportStatus = reportStatus;
             _workers = new SubmitWorkers(RunRequest);
+            _cancelIfOrphaned = CancelIfOrphaned;
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -1657,25 +1659,17 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (HasOpenPosition(filledExit.MasterAccount, filledExit.Instrument))
                 return;
 
-            string followerName = filledExit.FollowerName;
-            string instrumentName = filledExit.Instrument.FullName;
+            _links.ForEachLiveExit(filledExit.FollowerName, filledExit.Instrument.FullName, _cancelIfOrphaned);
+        }
 
-            foreach (OrderLink link in _links.FollowerOrderLinks())
-            {
-                if (!link.IsExit || link.IsTerminal)
-                    continue;
-                if (!string.Equals(link.FollowerName, followerName, StringComparison.Ordinal))
-                    continue;
-                if (link.Instrument.FullName != instrumentName)
-                    continue;
+        private void CancelIfOrphaned(OrderLink link)
+        {
+            bool orphaned = link.FollowerOco.Length == 0
+                ? link.MasterTerminal
+                : _links.HasFilledSibling(link);
 
-                bool orphaned = link.FollowerOco.Length == 0
-                    ? link.MasterTerminal
-                    : _links.HasFilledSibling(link);
-
-                if (orphaned)
-                    RequestLinkCancel(link);
-            }
+            if (orphaned)
+                RequestLinkCancel(link);
         }
 
         // Fail closed: a master exit went terminal but we hold no mapping for it
@@ -2379,11 +2373,22 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return _linksByFollowerOrderId.ContainsKey(followerOrderId);
             }
 
-            // Live enumeration, not a snapshot: links mapped or removed meanwhile may be missed.
-            public IEnumerable<OrderLink> FollowerOrderLinks()
+            // Hands visit every exit link of this follower in this instrument that is not
+            // terminal yet. Live enumeration, not a snapshot: links mapped or removed
+            // meanwhile may be missed. visit runs inside the scan, link by link.
+            public void ForEachLiveExit(string followerName, string instrumentName, Action<OrderLink> visit)
             {
                 foreach (KeyValuePair<long, OrderLink> pair in _linksByFollowerOrderId)
-                    yield return pair.Value;
+                {
+                    OrderLink link = pair.Value;
+                    if (!link.IsExit || link.IsTerminal)
+                        continue;
+                    if (!string.Equals(link.FollowerName, followerName, StringComparison.Ordinal))
+                        continue;
+                    if (link.Instrument.FullName != instrumentName)
+                        continue;
+                    visit(link);
+                }
             }
 
             // A snapshot of the link's follower OCO group, the link included; null without one.
