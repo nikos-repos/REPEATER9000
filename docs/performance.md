@@ -146,7 +146,7 @@ other configurations of the same run:
 
 ## how it was measured
 
-- **harness.** `tools/bench/extract.py` cuts the copier's order-handling regions out of `REPEATER9000.cs` and compiles them, unmodified, against simulated ninjatrader accounts (`tools/bench/Engine/Stubs.cs`). the window, dialogs and settings files are replaced by stubs.
+- **harness.** `tools/bench/extract.py` cuts the copier out of `REPEATER9000.cs` and compiles it, unmodified, against simulated ninjatrader accounts (`tools/bench/Engine/Stubs.cs`). since the module split, that is the wpf-free `Copier` region, driven by `HarnessAdapter.template` in place of the window. older revisions such as `4f80940` keep the engine inside the window class: the harness takes its order-handling regions and replaces the window, dialogs and settings files with stubs (`HarnessPartial.template`).
 - **runtime.** .net framework 4.8 on a 24-thread windows host, started from wsl, with tiered compilation off to match .net framework's jit. the harness compiles its own code ahead of time so first-trade numbers measure only the copier.
 - **iterations.** each iteration copies a limit entry, changes it and cancels it, timing each step, then runs an atm round trip: a market entry, a bracket, a stop move and a target fill with its oco cancel.
 - **scenarios.** 1, 5 or 20 followers; account calls instant or busy-waiting 20 µs; 20 ms of idle before each timed event, so every worker is parked, or 0.5 ms; 16 normal-priority threads spinning on the side for the busy machine; the latency probe on or off.

@@ -1,0 +1,124 @@
+
+namespace NinjaTrader.NinjaScript.__NS__
+{
+    // Stands in for the WPF window: drives the copier the way the window does,
+    // without the settings file.
+    public sealed class Repeater9000Window : HarnessUi.IHarnessEngine
+    {
+        private readonly List<string> _harnessStatuses = new List<string>();
+        private readonly List<FollowerAccountData> _followers = new List<FollowerAccountData>();
+        private readonly List<FollowerGroupData> _groups = new List<FollowerGroupData>();
+        private readonly Repeater9000Copier _copier;
+
+        public Repeater9000Window()
+        {
+            _copier = new Repeater9000Copier(UpdateStatus);
+            try
+            {
+                _copier.RefreshAccounts();
+                _copier.Configure(_followers, _groups);
+                if (_copier.LatencyProbeEnabled)
+                {
+                    _copier.LatencyProbeEnabled = true;
+                    UpdateStatus("Latency probe on");
+                }
+                else
+                {
+                    UpdateStatus("Latency probe off");
+                }
+            }
+            catch
+            {
+                _copier.Close();
+                throw;
+            }
+        }
+
+        // The window's SaveSettings writes the file, then rebuilds the routes; keep the rebuild.
+        private void SaveSettings()
+        {
+            _copier.Configure(_followers, _groups);
+        }
+
+        private void UpdateStatus(string message)
+        {
+            lock (_harnessStatuses) _harnessStatuses.Add(message);
+        }
+
+        public void Configure(string[][] groups, string[][] followers)
+        {
+            _groups.Clear();
+            foreach (string[] g in groups)
+            {
+                FollowerGroupData group = new FollowerGroupData(g[0]);
+                group.LeaderAccountName = g[1];
+                _groups.Add(group);
+            }
+            _followers.Clear();
+            foreach (string[] f in followers)
+            {
+                FollowerAccountData follower = new FollowerAccountData(f[0]);
+                follower.GroupName = f[1];
+                _followers.Add(follower);
+            }
+            SaveSettings();
+        }
+
+        // Mirrors OnCopyingButtonClick / the latency probe checkbox handlers.
+        public void SetCopying(bool on)
+        {
+            _copier.CopyingEnabled = on;
+            SaveSettings();
+        }
+
+        public void SetProbe(bool on)
+        {
+            _copier.LatencyProbeEnabled = on;
+            SaveSettings();
+        }
+
+        public bool IsIdle()
+        {
+            return _copier.IsIdle;
+        }
+
+        // Mirrors OnClosed.
+        public void CloseEngine()
+        {
+            _copier.Close();
+            SaveSettings();
+        }
+
+        public List<string> Statuses
+        {
+            get { lock (_harnessStatuses) return new List<string>(_harnessStatuses); }
+        }
+
+        public string Counts()
+        {
+            List<string> parts = new List<string>();
+            AddCounts(this, parts);
+            parts.Sort(StringComparer.Ordinal);
+            return string.Join(" ", parts.ToArray());
+        }
+
+        // Collections count as engine state wherever they live: in this object or in
+        // the copier and its modules (every type in this namespace).
+        private void AddCounts(object owner, List<string> parts)
+        {
+            foreach (System.Reflection.FieldInfo f in owner.GetType().GetFields(
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic))
+            {
+                object value = f.GetValue(owner);
+                System.Collections.ICollection c = value as System.Collections.ICollection;
+                if (c != null)
+                {
+                    if (f.Name != "_harnessStatuses")
+                        parts.Add(f.Name + "=" + c.Count);
+                }
+                else if (value != null && value.GetType().Namespace == GetType().Namespace)
+                    AddCounts(value, parts);
+            }
+        }
+    }
+}
