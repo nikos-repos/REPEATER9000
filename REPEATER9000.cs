@@ -2488,29 +2488,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                     }
                 }
 
-                // False once the sweep removed it. While retired the account went unobserved,
-                // so an unfilled group's live orders may have ended unseen: those groups go.
-                // A filled group keeps its fill memory and waits for its closure as before.
+                // False once the sweep removed it. Every group stays as it was: a member seen
+                // live before retirement may still be live, and only its own terminal event
+                // may close the group. One that ended unobserved keeps its group for good.
                 public bool Reinstate()
                 {
                     lock (this)
                     {
-                        if (_removed)
-                            return false;
-                        if (!_retired)
-                            return true;
                         _retired = false;
+                        return !_removed;
                     }
-                    foreach (KeyValuePair<string, MasterOcoGroup> pair in _groups)
-                    {
-                        MasterOcoGroup group = pair.Value;
-                        lock (group)
-                        {
-                            if (!group.Filled)
-                                Forget(group);
-                        }
-                    }
-                    return true;
                 }
 
                 public bool Track(string masterOco, long orderId, OrderState state)
