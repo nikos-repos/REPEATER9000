@@ -1239,25 +1239,28 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // Attaches OnOrderUpdate to exactly the cached leader and follower accounts. An
-        // account that stays keeps its handler throughout, so none of its events is lost;
-        // a replaced account instance gets its handler before the old one loses it.
+        // account that stays keeps its handler throughout, so none of its events is lost.
+        // Dispatch goes by account name, so a replaced account instance loses its handler
+        // before the new one gets it: the two never both feed the copier.
         private void SyncAccountEventSubscriptions(HashSet<string> followerNames)
         {
             Dictionary<string, Account> subscribed = new Dictionary<string, Account>(StringComparer.Ordinal);
             foreach (KeyValuePair<string, Account> pair in _accountCache)
             {
-                if (!_leaderRoutesByName.ContainsKey(pair.Key) && !followerNames.Contains(pair.Key))
-                    continue;
-                Account current;
-                if (!_subscribedAccounts.TryGetValue(pair.Key, out current) || !ReferenceEquals(current, pair.Value))
-                    pair.Value.OrderUpdate += OnOrderUpdate;
-                subscribed[pair.Key] = pair.Value;
+                if (_leaderRoutesByName.ContainsKey(pair.Key) || followerNames.Contains(pair.Key))
+                    subscribed[pair.Key] = pair.Value;
             }
             foreach (KeyValuePair<string, Account> pair in _subscribedAccounts)
             {
                 Account kept;
                 if (!subscribed.TryGetValue(pair.Key, out kept) || !ReferenceEquals(kept, pair.Value))
                     Unsubscribe(pair.Value);
+            }
+            foreach (KeyValuePair<string, Account> pair in subscribed)
+            {
+                Account current;
+                if (!_subscribedAccounts.TryGetValue(pair.Key, out current) || !ReferenceEquals(current, pair.Value))
+                    pair.Value.OrderUpdate += OnOrderUpdate;
             }
             _subscribedAccounts = subscribed;
         }
