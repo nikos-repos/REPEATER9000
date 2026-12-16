@@ -1041,6 +1041,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         private readonly Action<string> _reportStatus; // status line sink, any thread
         private readonly Dictionary<string, Account> _accountCache =
             new Dictionary<string, Account>(StringComparer.Ordinal);
+        private Dictionary<string, Account> _subscribedAccounts =
+            new Dictionary<string, Account>(StringComparer.Ordinal);  // accounts OnOrderUpdate is attached to; configuring thread only
 
         // _copiedLeaderOrders only deduplicates the initial copy of a master order.
         // It never suppresses later change/cancel/fill mirroring - that flows
@@ -1117,9 +1119,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             get { return _workers.IsIdle; }
         }
 
+        // Subscriptions outlive the cache: the next Configure reconciles them.
         public void RefreshAccounts()
         {
-            UnsubscribeFromAccountEvents();
             _accountCache.Clear();
             lock (Account.All)
             {
@@ -1178,7 +1180,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             // Before the routes: every event they admit finds its leader's OCO tracking.
             _links.TrackLeaders(routesByLeader.Keys);
             _leaderRoutesByName = routesByLeader;
-            RefreshAccountEventSubscriptions(followerNames);
+            SyncAccountEventSubscriptions(followerNames);
         }
 
         // Flattens every follower account that holds a position; returns how many.
@@ -1236,29 +1238,46 @@ namespace NinjaTrader.NinjaScript.AddOns
             return null;
         }
 
-        private void RefreshAccountEventSubscriptions(HashSet<string> followerNames)
+        // Attaches OnOrderUpdate to exactly the cached leader and follower accounts. An
+        // account that stays keeps its handler throughout, so none of its events is lost;
+        // a replaced account instance gets its handler before the old one loses it.
+        private void SyncAccountEventSubscriptions(HashSet<string> followerNames)
         {
-            UnsubscribeFromAccountEvents();
-
+            Dictionary<string, Account> subscribed = new Dictionary<string, Account>(StringComparer.Ordinal);
             foreach (KeyValuePair<string, Account> pair in _accountCache)
             {
-                if (_leaderRoutesByName.ContainsKey(pair.Key) || followerNames.Contains(pair.Key))
+                if (!_leaderRoutesByName.ContainsKey(pair.Key) && !followerNames.Contains(pair.Key))
+                    continue;
+                Account current;
+                if (!_subscribedAccounts.TryGetValue(pair.Key, out current) || !ReferenceEquals(current, pair.Value))
                     pair.Value.OrderUpdate += OnOrderUpdate;
+                subscribed[pair.Key] = pair.Value;
             }
+            foreach (KeyValuePair<string, Account> pair in _subscribedAccounts)
+            {
+                Account kept;
+                if (!subscribed.TryGetValue(pair.Key, out kept) || !ReferenceEquals(kept, pair.Value))
+                    Unsubscribe(pair.Value);
+            }
+            _subscribedAccounts = subscribed;
         }
 
         private void UnsubscribeFromAccountEvents()
         {
-            foreach (Account account in _accountCache.Values)
+            foreach (Account account in _subscribedAccounts.Values)
+                Unsubscribe(account);
+            _subscribedAccounts.Clear();
+        }
+
+        private void Unsubscribe(Account account)
+        {
+            try
             {
-                try
-                {
-                    account.OrderUpdate -= OnOrderUpdate;
-                }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine("REPEATER9000 unsubscribe failed: " + ex);
-                }
+                account.OrderUpdate -= OnOrderUpdate;
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine("REPEATER9000 unsubscribe failed: " + ex);
             }
         }
 
