@@ -1175,6 +1175,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             foreach (KeyValuePair<string, List<FollowerCopyRoute>> pair in routeLists)
                 routesByLeader[pair.Key] = pair.Value.ToArray();
 
+            // Before the routes: every event they admit finds its leader's OCO tracking.
+            _links.TrackLeaders(routesByLeader.Keys);
             _leaderRoutesByName = routesByLeader;
             RefreshAccountEventSubscriptions(followerNames);
         }
@@ -1214,6 +1216,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             _workers.Close();
             UnsubscribeFromAccountEvents();
+            _links.TrackLeaders(new string[0]);
         }
 
         #endregion
@@ -1375,6 +1378,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             OrderState orderState = e.OrderState;
             long masterOrderId = order.Id;
 
+            // Before any handling, so a sibling's cancel finds this order's fill.
+            bool ocoSiblingFilled = _links.TrackMasterOrder(account.Name, order.Oco, masterOrderId, orderState);
+
             List<OrderLink> links;
             if (!_links.TryGetMaster(masterOrderId, out links))
             {
@@ -1390,9 +1396,6 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     byte claimed;
                     _copiedLeaderOrders.TryRemove(masterOrderId, out claimed);
-
-                    if (orderState == OrderState.Filled)
-                        _links.NoteMasterOcoFill(order.Oco);
 
                     // Fail closed: a master exit ended but no mapping exists for it
                     // (e.g. the copier was restarted mid-trade). Cancel matching
@@ -1416,7 +1419,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     break;
 
                 case OrderState.Cancelled:
-                    HandleMasterOrderCancelled(order, links);
+                    HandleMasterOrderCancelled(order, links, ocoSiblingFilled);
                     break;
 
                 case OrderState.Rejected:
@@ -1479,8 +1482,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private void HandleMasterOrderFilled(Order masterOrder, List<OrderLink> links)
         {
-            _links.NoteMasterOcoFill(masterOrder.Oco);
-
             // Follower copies of a filled master order stay working on purpose:
             // the follower bracket resolves through its own fills and OCO. A
             // follower stop is never cancelled just because the master filled.
@@ -1491,10 +1492,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             CleanupMasterOrder(masterOrder.Id);
         }
 
-        private void HandleMasterOrderCancelled(Order masterOrder, List<OrderLink> links)
+        private void HandleMasterOrderCancelled(Order masterOrder, List<OrderLink> links, bool ocoSiblingFilled)
         {
-            bool ocoSiblingFilled = _links.MasterOcoFilled(masterOrder.Oco);
-
             if (!ocoSiblingFilled)
             {
                 // Genuine cancel (trader or ATM removed the order): mirror it.
@@ -2299,9 +2298,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         // concurrent.
         private sealed class OrderLinks
         {
-            // NinjaTrader cancels a filled order's OCO siblings within moments, so a
-            // sibling copied later than that cannot exist; the window only bounds the memory.
-            private static readonly long FillMemoryTicks = 10 * 60 * Stopwatch.Frequency;
+            // A filled master OCO group's fill memory outlives the moment its leader
+            // account confirmed every member terminal by 3 minutes, plus up to one sweep.
+            private const int ClosedOcoMemoryMs = 3 * 60 * 1000;
+            private const int ClosedOcoSweepMs = 30 * 1000;
 
             private readonly ConcurrentDictionary<LinkKey, OrderLink> _linksByMasterFollower =
                 new ConcurrentDictionary<LinkKey, OrderLink>();                                 // LinkKey(masterOrderId, followerName) -> link
@@ -2313,9 +2313,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 new ConcurrentDictionary<string, string>(StringComparer.Ordinal);              // masterOco|followerName -> follower OCO id
             private readonly ConcurrentDictionary<string, List<OrderLink>> _followerOcoGroups =
                 new ConcurrentDictionary<string, List<OrderLink>>(StringComparer.Ordinal);     // follower OCO id -> member links
-            private readonly ConcurrentDictionary<string, long> _masterOcoFillSeen =
-                new ConcurrentDictionary<string, long>(StringComparer.Ordinal);                // master OCO ids and latest member-fill timestamps
-            private long _nextFillMemoryPurge; // Stopwatch ticks; the purge scan runs at most once a minute
+            private readonly ConcurrentDictionary<string, LeaderOcoGroups> _ocoGroupsByLeader =
+                new ConcurrentDictionary<string, LeaderOcoGroups>(StringComparer.Ordinal);     // leader account name -> its master OCO groups
 
             public bool IsEmpty
             {
@@ -2424,30 +2423,181 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return false;
             }
 
-            // Fill memory lives while follower OCO mappings of this master OCO exist.
-            // Remove drops it when the last mapping is dropped; otherwise it is purged
-            // only once it is older than FillMemoryTicks with no mapping left. The scan
-            // runs at most once a minute, so a master fill stays O(1).
-            public void NoteMasterOcoFill(string masterOco)
+            // OCO tracking runs for these leaders. A leader dropped from the routes keeps
+            // its tracking ClosedOcoMemoryMs longer, so events its old routes admitted
+            // still classify; re-adding it meanwhile keeps everything. Close passes none.
+            // Configuring thread only.
+            public void TrackLeaders(ICollection<string> leaderNames)
             {
-                if (string.IsNullOrEmpty(masterOco))
-                    return;
-
-                long now = Stopwatch.GetTimestamp();
-                _masterOcoFillSeen[masterOco] = now;
-                if (now < Volatile.Read(ref _nextFillMemoryPurge))
-                    return;
-                Volatile.Write(ref _nextFillMemoryPurge, now + FillMemoryTicks / 10);
-                foreach (KeyValuePair<string, long> pair in _masterOcoFillSeen)
+                foreach (KeyValuePair<string, LeaderOcoGroups> pair in _ocoGroupsByLeader)
                 {
-                    if (now - pair.Value > FillMemoryTicks && !HasFollowerOcoMappings(pair.Key))
-                        ((ICollection<KeyValuePair<string, long>>)_masterOcoFillSeen).Remove(pair);
+                    if (!leaderNames.Contains(pair.Key))
+                        pair.Value.Retire();
+                }
+                foreach (string name in leaderNames)
+                {
+                    while (!_ocoGroupsByLeader.GetOrAdd(name, n => new LeaderOcoGroups(n, _ocoGroupsByLeader)).Reinstate())
+                    {
+                        // its sweep removed it just now: add a fresh one
+                    }
                 }
             }
 
-            public bool MasterOcoFilled(string masterOco)
+            // Records the order's state in its master OCO group and returns whether a member
+            // of that group filled: a cancel with a filled sibling came from NinjaTrader.
+            public bool TrackMasterOrder(string leaderName, string masterOco, long orderId, OrderState state)
             {
-                return !string.IsNullOrEmpty(masterOco) && _masterOcoFillSeen.ContainsKey(masterOco);
+                LeaderOcoGroups groups;
+                return !string.IsNullOrEmpty(masterOco) && _ocoGroupsByLeader.TryGetValue(leaderName, out groups) &&
+                    groups.Track(masterOco, orderId, state);
+            }
+
+            // One leader account's master OCO groups as the account reports them: every
+            // live report adds the order, its terminal report removes it. Once no member
+            // is live the group is closed. Without a fill it is forgotten at once; with
+            // one, the leader's own sweep timer forgets it ClosedOcoMemoryMs later, because
+            // a member the account reports late reopens the group and its cancel must still
+            // find the fill. The event thread never touches a timer: arming one costs
+            // microseconds.
+            private sealed class LeaderOcoGroups
+            {
+                private readonly ConcurrentDictionary<string, MasterOcoGroup> _groups =
+                    new ConcurrentDictionary<string, MasterOcoGroup>(StringComparer.Ordinal);   // master OCO id -> group
+                private readonly string _leaderName;
+                private readonly ConcurrentDictionary<string, LeaderOcoGroups> _owner;
+                private readonly System.Threading.Timer _sweep;
+                private bool _retired;   // guarded by this
+                private bool _removed;   // guarded by this; out of _owner for good
+                private int _retiredAt;  // Environment.TickCount
+
+                public LeaderOcoGroups(string leaderName, ConcurrentDictionary<string, LeaderOcoGroups> owner)
+                {
+                    _leaderName = leaderName;
+                    _owner = owner;
+                    _sweep = new System.Threading.Timer(ForgetExpired, null, ClosedOcoSweepMs, ClosedOcoSweepMs);
+                }
+
+                public void Retire()
+                {
+                    lock (this)
+                    {
+                        if (_retired)
+                            return;
+                        _retired = true;
+                        _retiredAt = Environment.TickCount;
+                    }
+                }
+
+                // False once the sweep removed it. While retired the account went unobserved,
+                // so an unfilled group's live orders may have ended unseen: those groups go.
+                // A filled group keeps its fill memory and waits for its closure as before.
+                public bool Reinstate()
+                {
+                    lock (this)
+                    {
+                        if (_removed)
+                            return false;
+                        if (!_retired)
+                            return true;
+                        _retired = false;
+                    }
+                    foreach (KeyValuePair<string, MasterOcoGroup> pair in _groups)
+                    {
+                        MasterOcoGroup group = pair.Value;
+                        lock (group)
+                        {
+                            if (!group.Filled)
+                                Forget(group);
+                        }
+                    }
+                    return true;
+                }
+
+                public bool Track(string masterOco, long orderId, OrderState state)
+                {
+                    bool ended = state == OrderState.Cancelled || state == OrderState.Rejected;
+                    while (true)
+                    {
+                        MasterOcoGroup group;
+                        if (!ended)
+                            group = _groups.GetOrAdd(masterOco, k => new MasterOcoGroup(k));
+                        else if (!_groups.TryGetValue(masterOco, out group))
+                            return false; // nothing live, nothing filled: nothing to remember
+
+                        lock (group)
+                        {
+                            if (group.Forgotten)
+                                continue; // forgotten meanwhile: look the group up again
+
+                            if (state == OrderState.Filled)
+                                group.Filled = true;
+                            else if (!ended)
+                            {
+                                group.LiveOrderIds.Add(orderId);
+                                return group.Filled;
+                            }
+                            group.LiveOrderIds.Remove(orderId);
+                            if (group.LiveOrderIds.Count == 0)
+                            {
+                                if (group.Filled)
+                                    group.ClosedAt = Environment.TickCount;
+                                else
+                                    Forget(group);
+                            }
+                            return group.Filled;
+                        }
+                    }
+                }
+
+                // Timer thread. Open groups wait for their next closure, which restarts the
+                // clock; a retired leader goes whole once its grace is over.
+                private void ForgetExpired(object state)
+                {
+                    int now = Environment.TickCount;
+                    lock (this)
+                    {
+                        if (_retired && unchecked(now - _retiredAt) >= ClosedOcoMemoryMs)
+                        {
+                            _removed = true;
+                            ((ICollection<KeyValuePair<string, LeaderOcoGroups>>)_owner).Remove(
+                                new KeyValuePair<string, LeaderOcoGroups>(_leaderName, this));
+                            _sweep.Dispose();
+                            return;
+                        }
+                    }
+                    foreach (KeyValuePair<string, MasterOcoGroup> pair in _groups)
+                    {
+                        MasterOcoGroup group = pair.Value;
+                        lock (group)
+                        {
+                            if (group.Filled && group.LiveOrderIds.Count == 0 &&
+                                unchecked(now - group.ClosedAt) >= ClosedOcoMemoryMs)
+                                Forget(group);
+                        }
+                    }
+                }
+
+                // Caller holds the group's lock.
+                private void Forget(MasterOcoGroup group)
+                {
+                    group.Forgotten = true;
+                    ((ICollection<KeyValuePair<string, MasterOcoGroup>>)_groups).Remove(
+                        new KeyValuePair<string, MasterOcoGroup>(group.Oco, group));
+                }
+            }
+
+            private sealed class MasterOcoGroup
+            {
+                public readonly string Oco;
+                public readonly HashSet<long> LiveOrderIds = new HashSet<long>();
+                public bool Filled;
+                public bool Forgotten;   // out of its leader's map; trackers holding it look again
+                public int ClosedAt;     // Environment.TickCount when a filled group last closed
+
+                public MasterOcoGroup(string oco)
+                {
+                    Oco = oco;
+                }
             }
 
             public void Remove(OrderLink link)
@@ -2497,25 +2647,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                             string followerOco;
                             _followerOcoByMasterOco.TryRemove(
                                 link.MasterOco + "|" + link.FollowerName, out followerOco);
-                            if (!HasFollowerOcoMappings(link.MasterOco))
-                            {
-                                long fillSeen;
-                                _masterOcoFillSeen.TryRemove(link.MasterOco, out fillSeen);
-                            }
                         }
                     }
                 }
-            }
-
-            // .Keys is a locked point-in-time snapshot on purpose: a live enumeration can
-            // miss a mapping added and another removed mid-scan, and drop the fill memory.
-            private bool HasFollowerOcoMappings(string masterOco)
-            {
-                string prefix = masterOco + "|";
-                foreach (string key in _followerOcoByMasterOco.Keys)
-                    if (key.StartsWith(prefix, StringComparison.Ordinal))
-                        return true;
-                return false;
             }
 
             public static OrderLink[] Snapshot(List<OrderLink> links)
